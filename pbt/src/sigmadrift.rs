@@ -88,6 +88,17 @@ impl SdConfig {
         if fields.iter().any(|value| !value.is_finite()) {
             return Err(SdError::InvalidInput("configuration fields must be finite"));
         }
+        if !(0.0..=10_000.0).contains(&self.fitts_a) {
+            return Err(SdError::InvalidInput("fitts_a must be in [0, 10000]"));
+        }
+        if !(0.0..=10_000.0).contains(&self.fitts_b) {
+            return Err(SdError::InvalidInput("fitts_b must be in [0, 10000]"));
+        }
+        if self.peak_time_ratio <= 0.03 || self.peak_time_ratio > 1.0 {
+            return Err(SdError::InvalidInput(
+                "peak_time_ratio must be in (0.03, 1]",
+            ));
+        }
         validate_width(self.target_width)?;
         if self.gamma_shape <= 0.0 {
             return Err(SdError::InvalidInput("gamma_shape must be positive"));

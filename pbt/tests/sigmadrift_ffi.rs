@@ -352,3 +352,56 @@ fn reference_metrics_validates_inputs() {
         }
     );
 }
+
+#[test]
+fn validate_rejects_values_that_hang_or_poison_sigmadrift() {
+    let defaults = SdConfig::default();
+    for cfg in [
+        SdConfig {
+            fitts_a: 1e15,
+            ..defaults
+        },
+        SdConfig {
+            fitts_a: -1.0,
+            ..defaults
+        },
+        SdConfig {
+            fitts_b: f64::MAX,
+            ..defaults
+        },
+        SdConfig {
+            fitts_b: 10_000.1,
+            ..defaults
+        },
+        SdConfig {
+            peak_time_ratio: 0.03,
+            ..defaults
+        },
+        SdConfig {
+            peak_time_ratio: 1.01,
+            ..defaults
+        },
+    ] {
+        assert!(
+            matches!(cfg.validate(), Err(SdError::InvalidInput(_))),
+            "configuration should be rejected: {cfg:?}"
+        );
+    }
+    assert_eq!(
+        SdConfig {
+            fitts_a: 10_000.0,
+            fitts_b: 0.0,
+            ..defaults
+        }
+        .validate(),
+        Ok(())
+    );
+    assert_eq!(
+        SdConfig {
+            peak_time_ratio: 0.031,
+            ..defaults
+        }
+        .validate(),
+        Ok(())
+    );
+}

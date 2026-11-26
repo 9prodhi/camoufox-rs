@@ -23,6 +23,7 @@
 pub mod browser;
 pub mod context;
 pub mod dialog;
+pub mod input;
 pub(crate) mod exec_ctx;
 pub mod main_frame;
 pub(crate) mod page_registry;

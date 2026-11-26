@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Isolated, offline contract tests. Never use the real browser cache.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GATE_CACHE_DIR="$tmp/cache" GATE_MANIFEST="$tmp/browsers.toml"
+printf 'not a browser archive\n' > "$tmp/archive.zip"
+cat > "$GATE_MANIFEST" <<EOF
+[browsers.fake]
+version = "test"
+url = "file://$tmp/archive.zip"
+sha256 = "$(printf '%064d' 0)"
+arch = "$(uname -m)"
+EOF
+if output=$(bash "$root/scripts/gate" fetch fake 2>&1); then
+    echo 'FAIL: fetch accepted a bad checksum' >&2; exit 1
+fi
+if [[ "$output" != *'sha256 mismatch'* ]]; then
+    printf 'FAIL: expected sha256 mismatch, got: %s\n' "$output" >&2; exit 1
+fi
+cat > "$GATE_MANIFEST" <<EOF
+[browsers.official-159-$(uname -m)]
+version = "test"
+url = "http://127.0.0.1:1/unreachable.zip"
+sha256 = "$(printf '%064d' 0)"
+arch = "$(uname -m)"
+EOF
+if ! output=$(GATE_REQUIRE_BROWSERS=0 bash "$root/scripts/gate" tier1 2>&1); then
+    printf 'FAIL: optional unavailable browser failed: %s\n' "$output" >&2; exit 1
+fi
+if [[ "$output" != *'SKIP tier1: pinned browser official-159-'* ]]; then
+    printf 'FAIL: missing SKIP tier1: %s\n' "$output" >&2; exit 1
+fi
+if output=$(GATE_REQUIRE_BROWSERS=1 bash "$root/scripts/gate" tier1 2>&1); then
+    echo 'FAIL: required unavailable browser succeeded' >&2; exit 1
+fi
+printf 'PASS: checksum rejection, optional SKIP, required-browser failure\n'

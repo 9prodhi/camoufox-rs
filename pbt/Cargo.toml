@@ -9,6 +9,12 @@ license = "MIT"
 
 [workspace]
 
+[features]
+browser = []
+
+[dev-dependencies]
+tiny_http = "0.12"
+
 [dependencies]
 camoufox = { path = "..", features = ["humanize"] }
 ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "3983b2e339ac5f6b843bef62c7fa6a88eba75370" }

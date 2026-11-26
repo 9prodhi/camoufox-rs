@@ -4,7 +4,7 @@ Date: **2026-11-26**. Environment: SigmaDrift **cfb2bc3**, ephyra **3983b2e**, r
 
 Exact numbers, committed `.ephyra/regressions/`, and `EPHYRA_REPLAY` lines reproduce only with the same C++ standard library and compiler settings: here **libstdc++ / g++ 13.3, ISO C++20** (`-std=c++20`, `-ffp-contract=off`). SigmaDrift uses `std::uniform_real_distribution`, `std::normal_distribution`, and `std::gamma_distribution`, whose sampled outputs are implementation-defined; floating-point contraction also affects results. Clang defaults to `-ffp-contract=on` and emits FMA on aarch64. On libc++/clang a reproducer may pass without any fix, so a pass on a different toolchain is not evidence of a fix.
 
-Three confirmed findings are recorded below: a reference-metrics/configuration inconsistency, an upstream timing-accuracy claim mismatch, and a bridge click that does not verify target containment. The three discovering properties and three plain minimal reproducers are ignored so the default suite remains green; they assert the desired behavior, not the current defect. Remembered failures in `.ephyra/regressions/` remain available for replay. Investigation results are carried forward here, not newly re-triaged.
+Three confirmed defects and one known-gap characterization are recorded below: a reference-metrics/configuration inconsistency, an upstream timing-accuracy claim mismatch, a bridge click that does not verify target containment, and refresh-paced held-button moves (F-4). The three discovering properties and three plain minimal reproducers are ignored so the default suite remains green; they assert the desired behavior, not the current defect. Remembered failures in `.ephyra/regressions/` remain available for replay. Investigation results are carried forward here, not newly re-triaged.
 
 All commands below run from `pbt/`. Ignored tests require `--ignored` explicitly. Header references mean `vendor/sigmadrift/motor_synergy.h`; upstream README references mean the cfb2bc3 README (local source: `/home/om/.cache/ephyra-sigmadrift/SigmaDrift/README.md`).
 
@@ -68,6 +68,28 @@ cargo test --offline --test findings f3_final_mousedown_lands_inside_target -- -
 **Final-review probe:** over **20,000 Tiny tasks**, the pixel miss rate was **7.76%**, versus a geometric miss rate (unfloored endpoint outside the rectangle) of **7.22%**. In **267** cases the endpoint was geometrically inside but `floor()` against a fractional edge clicked outside; in **159** cases the reverse occurred. Integer quantization in the bridge is itself responsible for part of the misses. These are the final-review probe's numbers, separate from the prior investigation above.
 
 **Verdict:** real defect in `pbt::dispatch::click_events`: the bridge does not enforce “the intended target receives the action.” **Caveat:** SigmaDrift deliberately models human endpoint error; that is not an upstream bug, nor is this measurement proof of human-error calibration. Automation needs a target-aware final correction/check before pressing, ideally corrective movement rather than a discontinuous snap. No such fix is in scope here.
+
+## F-4 — Held-button moves are refresh-paced, not 8 ms batches (known gap)
+
+- **Owner:** Camoufox v159 native held-button dispatch; measurement only, not a SigmaDrift defect or a new drag implementation.
+- **Characterization:** `held_button_moves_one_per_frame_on_v159` in `tests/drag_shape.rs`, with `fixtures/drag.html` served by tiny_http on `127.0.0.1:0`. Official **Firefox/159.0-beta.43**, headless, **aarch64**; `Browser.getInfo.moveIntervalMs` is absent.
+- **Input:** separate range-slider and canvas drags, each mousedown, **60 raw moves submitted at 2 ms scheduling intervals**, then mouseup after awaiting every move reply. Each move advances 5 px horizontally (300 px total). Submissions do not wait for the previous reply; native dispatch still takes about a second to drain. The slider assertion also confirms its value actually changed.
+- **Recorder:** fixture capture-phase `pointermove` listener records only `buttons & 1`, with `event.timeStamp`, current requestAnimationFrame callback counter, and `getCoalescedEvents().length`. Counts are grouped by that counter, using **occupied frames only** (idle frames cannot lower the median). At least eight occupied frames are required to avoid a vacuous pass.
+
+Observed run (raw move calls only; elapsed time includes draining replies and mouseup):
+
+| Target | Dispatched held pointermoves | Occupied animation frames | Events/frame min / median / max | Coalesced-length distribution (length → event count) | Elapsed |
+| --- | ---: | ---: | --- | --- | ---: |
+| Range slider | 60 | 60 | 1 / **1** / 1 | **1 → 60** | 1108.64 ms |
+| Canvas | 60 | 60 | 1 / **1** / 1 | **1 → 60** | 999.35 ms |
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox cargo test --features browser --test drag_shape -- --ignored --nocapture --test-threads=1
+```
+
+**Verdict / known gap:** both drags deliver one held-button pointermove per occupied refresh frame, each containing one coalesced sample, despite 2 ms raw submissions. This is not the unheld 8 ms move-batching shape. Per ruling R12 the regression assertion is **median dispatched pointermoves per occupied animation frame <= 1**, not a bound on coalesced sample count and not a claim that every frame must match. The observed coalesced distribution is reported separately. No batching assertion or drag workaround is introduced.
+
+**Follow-up:** [Task 17 in the humanized-input plan](../docs/superpowers/plans/2026-11-26-humanized-input.md) owns follow-up on the held-button gap; this task only measures and documents it. Timing and frame indices can vary by host/load. The test fails loudly if the median exceeds one, the recording has fewer than eight occupied frames, the slider fails to drag, or the browser is not v159. It does not establish human-likeness or guarantee that all possible changes in dispatch shape are detected.
 
 ## Triaged as test bugs
 

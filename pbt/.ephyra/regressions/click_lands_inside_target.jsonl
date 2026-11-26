@@ -1,0 +1,1 @@
+{"name":"click_lands_inside_target","seed":14689999948249451277,"iteration":16,"debug":"MoveTask { start: (1148.25, 605.25), target: TargetRect { x: 124.5, y: 537.25, w: 5.25, h: 7.25 }, seed: 870420123069658170 }","shrunk":"MoveTask { start: (1148.25, 541.0), target: TargetRect { x: 124.5, y: 537.25, w: 5.25, h: 7.25 }, seed: 870420123069658170 }","created":1795706000}

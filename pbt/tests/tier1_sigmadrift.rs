@@ -4,7 +4,7 @@ use camoufox_pbt::{
     kinematics::{fitts_predicted_mt, kinematics, median},
     sigmadrift::{generate, reference_metrics, SdConfig},
 };
-use ephyra::gens;
+use ephyra::{gens, GenExt};
 use std::num::NonZeroU64;
 
 fn classify_task(t: &MoveTask) {
@@ -37,19 +37,21 @@ fn sd_path_well_formed(t: MoveTask) {
 
 /// Source: SigmaDrift header line 184, `clamp(..., 2.0, 25.0)`.
 /// Allow 1e-9 ms tolerance when subtracting accumulated timestamps.
-#[ephyra::test(gen = move_task(), tests = 10_000)]
-fn sd_sample_intervals_within_clamp(t: MoveTask) -> ephyra::TestResult {
+/// Distances below 1 px are excluded by the generator filter.
+#[ephyra::test(
+    gen = camoufox_pbt::gen::move_task().filter("distance >= 1", |t| t.distance() >= 1.0),
+    tests = 10_000
+)]
+fn sd_sample_intervals_within_clamp(t: MoveTask) {
     // Absorbs floating-point error from subtracting accumulated timestamps.
     const INTERVAL_TOLERANCE: f64 = 1e-9;
     classify_task(&t);
-    ephyra::assume!(t.distance() >= 1.0);
     let path = generate(t.start, t.target.center(), &cfg_for(&t), t.seed).unwrap();
     for pair in path.windows(2) {
         let dt = pair[1].t - pair[0].t;
         assert!(dt >= 2.0 - INTERVAL_TOLERANCE, "sample interval: {dt}");
         assert!(dt <= 25.0 + INTERVAL_TOLERANCE, "sample interval: {dt}");
     }
-    ephyra::TestResult::Pass
 }
 
 /// Source: no-hang rule for the valid domain.
@@ -94,6 +96,7 @@ fn rust_kinematics_agree_with_reference(t: MoveTask) {
 
 /// Source: README usage passes config to `generate` and expects `compute_metrics`
 /// to describe the same model; header line 278 hard-codes `50 + 150 * id`.
+#[ignore = "exposes F-1, see FINDINGS.md"]
 #[ephyra::test(gen = (move_task(), fitts_config()), tests = 2_000)]
 fn reference_fitts_prediction_matches_config(input: (MoveTask, SdConfig)) {
     let (t, cfg) = input;
@@ -122,6 +125,7 @@ fn splitmix64(state: &mut u64) -> u64 {
 }
 
 /// Source: SigmaDrift README "Results vs WindMouse", "Real Human" column.
+#[ignore = "exposes F-2, see FINDINGS.md"]
 #[ephyra::test(
     gen = (
         gens::int(0u16..=359),
@@ -177,6 +181,7 @@ fn sd_matches_published_ranges(input: (u16, (u16, u16), u64)) {
 
 /// Source: camoufox-rs parity contract: the intended target receives the action
 /// (`case-studies/camoufox/PLAN.md`).
+#[ignore = "exposes F-3, see FINDINGS.md"]
 #[ephyra::test(gen = move_task(), tests = 10_000)]
 fn click_lands_inside_target(t: MoveTask) {
     classify_task(&t);

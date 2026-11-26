@@ -1,0 +1,68 @@
+# SigmaDrift PBT findings
+
+Date: **2026-11-26**. Environment: SigmaDrift **cfb2bc3**, ephyra **3983b2e**, rustc **1.90.0**, g++ **13.3.0**, **aarch64** (`uname -m`).
+
+Three confirmed findings are recorded below: a reference-metrics/configuration inconsistency, an upstream timing-accuracy claim mismatch, and an integration click that does not verify target containment. The three discovering properties and three plain minimal reproducers are ignored so the default suite remains green; they assert the desired behavior, not the current defect. Remembered failures in `.ephyra/regressions/` remain available for replay. Investigation results are carried forward here, not newly re-triaged.
+
+All commands below run from `pbt/`. Ignored tests require `--ignored` explicitly. Header references mean `pbt/vendor/sigmadrift/motor_synergy.h`; upstream README references mean the cfb2bc3 README (local source: `/home/om/.cache/ephyra-sigmadrift/SigmaDrift/README.md`).
+
+## F-1 — Reference Fitts prediction ignores custom constants
+
+- **Owner:** SigmaDrift upstream; the Rust wrapper forwards faithfully.
+- **Property:** `reference_fitts_prediction_matches_config`.
+- **Minimal input:** default `SdConfig` except `fitts_a = 0.0` (`fitts_b = 150.0`, width 20); start `(0, 0)`, end `(300, 400)`, straight distance 500, seed 1.
+- **Expected:** configured `a + b * log2(d/w + 1)` = **705.0659577211637 ms**, with absolute comparison tolerance `1e-9`.
+- **Actual:** reference `fitts_predicted_mt` = **755.0659577211637 ms**, the default-profile value. Generated movement time is 787.55 ms (investigation's rounded measurement), showing that generation does respond to the configuration. With default constants, both predictions are 755.0659577211637 ms. The shrunk property case (`a=4`, `b=95`, start `(46.75,162.0)`, target `{x:1066.5,y:114.5,w:25.75,h:94.25}`) instead gives configured **513.3078002390326** versus reference **854.1702109037358**.
+
+**Source evidence:** header:126 generates timing from `cfg.fitts_a + cfg.fitts_b * id`, but header:278 assigns `m.fitts_predicted_mt = 50.0 + 150.0 * id;`. The `compute_metrics` signature (header:237-241) accepts no configuration/constants. Upstream README:48-56, “Custom configuration”, passes `cfg.target_width` to metrics after generating with `cfg`.
+
+```sh
+EPHYRA_REPLAY=9990685843982932123:0 cargo test --offline --test tier1_sigmadrift reference_fitts_prediction_matches_config -- --ignored --test-threads=1
+cargo test --offline --test findings f1_reference_fitts_prediction_honors_config -- --ignored --exact
+```
+
+**Impact:** custom operator-profile tuning is compared with the wrong baseline, causing false deviations or apparent compliance. For example, the investigation measured 503.77 ms generated duration against a 755.07 ms default baseline at `a=4, b=95`. No error signals the mismatch.
+
+**Verdict:** real upstream consistency defect/design omission, not a test bug. **Caveat:** the README never explicitly promises that `compute_metrics` honors custom Fitts constants. This is not an unambiguous documented-contract violation; the API cannot currently pass those constants. Upstream could accept configuration/constants in metrics or explicitly document the fixed baseline.
+
+## F-2 — Emitted movement-time median exceeds the published human band
+
+- **Owner:** SigmaDrift upstream — documentation/accuracy claim, not an integration timing change.
+- **Property:** `sd_matches_published_ranges`.
+- **Minimal input:** start `(0,0)`, end `(630,0)` (direction 0 degrees), width 20, default configuration. Batch state 1; use the first **101 nonzero SplitMix64 outputs**, advancing state by `0x9E3779B97F4A7C15`, then the xor-shift/multiply steps with `0xBF58476D1CE4E5B9` and `0x94D049BB133111EB` as implemented in `tests/findings.rs` and the property.
+- **Expected:** median emitted movement time in **[750, 850] ms**; the README's SigmaDrift example is **827 ms**.
+- **Actual:** the minimal reproducer's median is **921.0607121174471 ms** (investigation table rounded to 921.06). The investigation's other 101-seed medians are path efficiency **0.9856** and sub-movements **3**, both in their stated ranges. In its 40,000-run study, movement-time median was **928.85 ms**, mean **931.65 ms**, and only **13.03%** were in [750,850]; 827 ms was at about the **7.3rd percentile**. Those larger-study numbers are prior investigation results, not a new gate or a new distribution run.
+
+**Source evidence:** upstream README:22 says `Same distance (~630px), same target width (20px):`; README:26 gives `| Movement Time | 827 ms | 499 ms | ~750-850 ms |`. Header:179 sets `double total_t = mt * 1.15;`, and header:245 measures `m.movement_time = path.back().t - path.front().t;`. Header:183-186 samples to the extended window and can retain the first point beyond it. The Fitts planned duration is about 803.4 ms; multiplying by 1.15 gives about 923.9 ms before the final sampling step, explaining the observed offset.
+
+```sh
+EPHYRA_REPLAY=10035602142633335216:0 cargo test --offline --test tier1_sigmadrift sd_matches_published_ranges -- --ignored --test-threads=1
+cargo test --offline --test findings f2_median_movement_time_matches_published_range -- --ignored --exact
+```
+
+**Impact:** a consumer sees roughly 929 ms rather than the advertised 827 ms for this geometry, about 100 ms (+12%) slower. This is a pacing/accuracy mismatch, not a crash. The extra sampling window appears intentional to accommodate corrective sub-movements.
+
+**Verdict:** real upstream documentation/accuracy defect under the emitted-span definition. **Caveat:** the README does not define “Movement Time”, nor specify a seed, sample count, or statistic. If it means planned `mt`, the median is about 803 ms and the band holds. If it means emitted sample span, as the library's own metrics and the consumer do, it does not. Upstream can clarify/correct the claim or change the sampling window; this task does neither.
+
+## F-3 — Bridge clicks an unchecked endpoint outside the target
+
+- **Owner:** camoufox-rs integration, not SigmaDrift.
+- **Property:** `click_lands_inside_target`.
+- **Minimal input:** `MoveTask { start: (1148.25, 541.0), target: TargetRect { x: 124.5, y: 537.25, w: 5.25, h: 7.25 }, seed: 870420123069658170 }`. Aim at center **(127.125, 540.875)** using target width **5.25** and otherwise default configuration.
+- **Expected:** final mousedown pixel inside the half-open target, x in **[124.5,129.75)** and y in **[537.25,544.5)** (and mouseup at the same valid pixel).
+- **Actual:** mousedown and mouseup pixel **(135,540)**, outside the x bound by **5.25 px** relative to the excluded right edge.
+
+**Source evidence:** `pbt/src/dispatch.rs:46-55` uses `path.last()` then `x: to_pixel(last.x)` / `y: to_pixel(last.y)` for both button events, without a target check. `pbt/src/dispatch.rs:18` uses `v.floor() as i32`. Header:147 corrects the remaining stroke by a random factor of 0.88-1.02; header:156-159 makes a second correction probabilistic, and header:222-231 adds drift/tremor/signal-dependent noise with no final target containment guarantee. The generator has a width, not the full target rectangle.
+
+```sh
+EPHYRA_REPLAY=14689999948249451277:16 cargo test --offline --test tier1_sigmadrift click_lands_inside_target -- --ignored --test-threads=1
+cargo test --offline --test findings f3_final_mousedown_lands_inside_target -- --ignored --exact
+```
+
+**Impact:** the prior investigation's 20,000 tasks per class missed **1511/20000 (7.55%)** tiny (4-12 px) targets, **1/20000 (0.01%)** normal targets, and **0/20000** large targets; pooled width 4-6 px missed **997/8525 (11.70%)**. There were no misses at widths 20 px or above in that sample, not a universal guarantee. Small controls may receive no click or a neighboring element may receive it, with no failure signal. The exact split between residual stroke error and noise for this seed was not measured.
+
+**Verdict:** real integration defect: the bridge mirrors a click pipeline that does not enforce “the intended target receives the action.” **Caveat:** SigmaDrift deliberately models human endpoint error; that is not an upstream bug, nor is this measurement proof of human-error calibration. Automation needs a target-aware final correction/check before pressing, ideally corrective movement rather than a discontinuous snap. No such fix is in scope here.
+
+## Triaged as test bugs
+
+`sd_sample_intervals_within_clamp` once observed **25.000000000000114 ms** from subtraction of accumulated floating-point timestamps. This was a test precision bug, not a fourth finding. The already-landed `1e-9 ms` tolerance addresses it; the property remains enabled and unchanged by Task 6.

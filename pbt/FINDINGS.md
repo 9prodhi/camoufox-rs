@@ -6,7 +6,7 @@ Exact numbers, committed `.ephyra/regressions/`, and `EPHYRA_REPLAY` lines repro
 
 Three confirmed findings are recorded below: a reference-metrics/configuration inconsistency, an upstream timing-accuracy claim mismatch, and a bridge click that does not verify target containment. The three discovering properties and three plain minimal reproducers are ignored so the default suite remains green; they assert the desired behavior, not the current defect. Remembered failures in `.ephyra/regressions/` remain available for replay. Investigation results are carried forward here, not newly re-triaged.
 
-All commands below run from `pbt/`. Ignored tests require `--ignored` explicitly. Header references mean `pbt/vendor/sigmadrift/motor_synergy.h`; upstream README references mean the cfb2bc3 README (local source: `/home/om/.cache/ephyra-sigmadrift/SigmaDrift/README.md`).
+All commands below run from `pbt/`. Ignored tests require `--ignored` explicitly. Header references mean `vendor/sigmadrift/motor_synergy.h`; upstream README references mean the cfb2bc3 README (local source: `/home/om/.cache/ephyra-sigmadrift/SigmaDrift/README.md`).
 
 ## F-1 — Reference Fitts prediction ignores custom constants
 

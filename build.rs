@@ -1,3 +1,4 @@
+#[cfg(feature = "humanize")]
 fn main() {
     println!("cargo:rerun-if-changed=csrc/sigmadrift_shim.cpp");
     println!("cargo:rerun-if-changed=vendor/sigmadrift/motor_synergy.h");
@@ -9,3 +10,6 @@ fn main() {
         .warnings(true)
         .compile("sigmadrift_shim");
 }
+
+#[cfg(not(feature = "humanize"))]
+fn main() {}

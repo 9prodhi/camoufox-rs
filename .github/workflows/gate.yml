@@ -26,3 +26,27 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgtk-3-0 libdbus-glib-1-2 xvfb
       - name: Run pinned-browser gates
         run: xvfb-run -a scripts/gate tier1 tier2 pbt
+
+  tier3:
+    runs-on: ubuntu-24.04
+    env:
+      GATE_REQUIRE_BROWSERS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install browser dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-0 libdbus-glib-1-2 xvfb
+      - name: Run humanized pinned-browser gate
+        run: xvfb-run -a scripts/gate tier3
+
+  pbt-browser:
+    runs-on: ubuntu-24.04
+    env:
+      GATE_REQUIRE_BROWSERS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install browser dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-0 libdbus-glib-1-2 xvfb
+      - name: Run pinned-browser property gate
+        run: xvfb-run -a scripts/gate pbt-browser

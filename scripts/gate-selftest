@@ -22,6 +22,22 @@ fi
 cat > "$GATE_MANIFEST" <<EOF
 [browsers.official-159-$(uname -m)]
 version = "test"
+url = "file://$tmp/archive.zip"
+sha256 = "$(printf '%064d' 0)"
+arch = "$(uname -m)"
+EOF
+for tier in tier1 tier2 tier3 pbt-browser; do
+    for required in 0 1; do
+        status=0
+        output=$(GATE_REQUIRE_BROWSERS=$required bash "$root/scripts/gate" "$tier" 2>&1) || status=$?
+        if [[ "$status" != 1 || "$output" != *'sha256 mismatch'* || "$output" == *'SKIP '* ]]; then
+            printf 'FAIL: checksum mismatch must fail with exit 1, never SKIP (tier=%s, required=%s, status=%s): %s\n' "$tier" "$required" "$status" "$output" >&2; exit 1
+        fi
+    done
+done
+cat > "$GATE_MANIFEST" <<EOF
+[browsers.official-159-$(uname -m)]
+version = "test"
 url = "http://127.0.0.1:1/unreachable.zip"
 sha256 = "$(printf '%064d' 0)"
 arch = "$(uname -m)"
@@ -35,4 +51,4 @@ fi
 if output=$(GATE_REQUIRE_BROWSERS=1 bash "$root/scripts/gate" tier1 2>&1); then
     echo 'FAIL: required unavailable browser succeeded' >&2; exit 1
 fi
-printf 'PASS: checksum rejection, optional SKIP, required-browser failure\n'
+printf 'PASS: fetch checksum rejection, tier checksum hard failure (optional/required), optional SKIP, required-browser failure\n'

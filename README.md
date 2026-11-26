@@ -32,6 +32,9 @@ The project's documentation follows the [Diataxis](https://diataxis.fr/) framewo
 - Rust 1.85+ (`rust-version` in `Cargo.toml`)
 - Unix-like OS for full functionality (process spawning + Unix sockets)
 - Camoufox binary available on disk
+- Optional `humanize` feature: a C++20-capable compiler (GCC or Clang) and C++
+  standard library for the vendored SigmaDrift shim. Without this feature the
+  client remains pure Rust: no `cc` dependency or C++ compilation.
 
 The CLI daemon resolves the Camoufox binary in this order:
 
@@ -59,6 +62,53 @@ CLI binary:
 ```bash
 cargo build --features cli --bin camoufox
 ```
+
+## Humanized Input (optional)
+
+```bash
+cargo build --features cli,humanize --bin camoufox
+camoufox launch --headless                         # humanized by default
+camoufox launch --headless --no-humanize           # raw input for this instance
+camoufox launch --headless --humanize-profile ./profile.json
+```
+
+With `humanize` compiled in, hover, click, fill, type, press and scroll use
+human-like trajectories, key timing and wheel notches by default. Without a
+profile, `HumanProfile::default()` applies. Precedence is launch flag >
+`CAMOUFOX_HUMANIZE=0` > default. The environment variable is read by the **daemon
+process at launch**, not forwarded by the client: set it in the daemon's
+environment, or use `launch --no-humanize`. On builds without `humanize`,
+`--no-humanize` is a no-op and `--humanize-profile` fails with kind
+`invalid_argument`: `this camoufox binary was built without the humanize feature`.
+
+Official v159 uses an 8 ms move interval. The warning
+`running at 125 Hz (official Camoufox move interval 8 ms)` appears in launch
+output and on the first humanized action per page. This is not a 500 Hz browser
+patch. The first humanized move checks coalesced-event timestamps and warns if
+the measured interval differs from the declared interval by more than 1 ms.
+
+JSON action data may include `warnings` (strings), `pasted` (unmappable text
+runs inserted as text), `scroll_fallback: true` (programmatic scrolling was
+needed), and `humanize_compressed: true` (timing compressed to fit the remaining
+request budget). These fields appear only when non-empty/true. Interrupted
+actions report progress such as `typed`, `path_completed` and `last_point`.
+
+A long humanized action holds the instance: other commands on that instance,
+even for another page, wait until it returns (A4). Other instances are unaffected.
+Dialogs, navigation and protocol errors stop multi-step input after awaiting
+in-flight replies; input does not continue into a new document. An action begun
+after a trusted `beforeunload` but before the new document commits proceeds in
+the old document until commit, then stops with kind `navigation` (R26).
+
+**Known drag gap (F-4):** official v159 delivers held-button moves at one move
+per refresh frame; they do not get hover-style batching. Drag is measured and
+documented only, not covered by a batching guarantee. A browser-side follow-up
+is tracked in [TODOS.md](TODOS.md).
+
+For the library facade and a compilable example, see
+[Library usage](docs/howto-library-usage.md#humanized-input) and the
+[API reference](docs/reference-library-api.md#humanized-input-feature--humanize).
+Raw `MainFrame::dispatch_*` calls remain raw; library users opt in via `Humanizer`.
 
 ## CLI Quick Start
 
@@ -597,8 +647,8 @@ Protocol traffic is traced at `camoufox::protocol=trace` with bounded payload pr
   frame; after touching the top-level page, click or fill inside the frame again
 - Instance/page IDs do not survive daemon restart; persistent profiles and cassettes remain on disk
 - Most requests to the *same* instance are serialized: a long-polling command (e.g.
-  `wait --timeout 60`) on one page blocks other commands for that instance until it returns.
-  Other instances are unaffected. Download waits and cassette validation, disk I/O,
+  `wait --timeout 60`) or a long humanized action on one page blocks other commands
+  for that instance until it returns. Other instances are unaffected. Download waits and cassette validation, disk I/O,
   and draining release the instance lock.
 - `close-tab`, `stop`, and `shutdown` finalize active cassettes. Tab cleanup has a
   15-second budget after acquiring its network-operation lock; stop and shutdown

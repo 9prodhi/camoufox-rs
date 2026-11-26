@@ -6,8 +6,14 @@ use super::{
     profile::HumanProfile,
     rng::SeededRng,
 };
-use crate::{api::main_frame::KeyEventParams, protocol::errors::ProtocolError};
-use std::{fmt, time::Instant};
+use crate::{
+    api::main_frame::KeyEventParams,
+    protocol::errors::{ProtocolError, ProtocolErrorKind},
+};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 /// Consecutive physical keys or an explicitly reported insert-text fallback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,24 +22,51 @@ pub enum Run {
     Paste(String),
 }
 
-/// Group adjacent characters by whether the shared key table maps them.
+/// Group mapped keys and paste runs without separating attached scalars.
+///
+/// Combining marks, variation selectors, skin tones, and ZWJ-linked scalars
+/// keep their base in the same paste run. This implements the input cluster
+/// ranges below, not full Unicode grapheme segmentation.
 pub fn split_runs(text: &str) -> Vec<Run> {
     let mut runs = Vec::new();
-    for c in text.chars() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let mut end = start + c.len_utf8();
+        let mut attached = false;
+        let mut join_next = c == '\u{200D}';
+        while let Some(&(index, next)) = chars.peek() {
+            if !join_next && next != '\u{200D}' && !attaches_to_base(next) {
+                break;
+            }
+            chars.next();
+            end = index + next.len_utf8();
+            attached = true;
+            join_next = next == '\u{200D}';
+        }
         let descriptor = char_descriptor(c);
-        if descriptor.is_mappable() {
+        if !attached && descriptor.is_mappable() {
             match runs.last_mut() {
                 Some(Run::Keys(keys)) => keys.push(descriptor),
                 _ => runs.push(Run::Keys(vec![descriptor])),
             }
         } else {
+            let cluster = &text[start..end];
             match runs.last_mut() {
-                Some(Run::Paste(text)) => text.push(c),
-                _ => runs.push(Run::Paste(c.to_string())),
+                Some(Run::Paste(text)) => text.push_str(cluster),
+                _ => runs.push(Run::Paste(cluster.to_owned())),
             }
         }
     }
     runs
+}
+
+fn attaches_to_base(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' |
+        '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' |
+        '\u{FE20}'..='\u{FE2F}' | '\u{FE00}'..='\u{FE0F}' |
+        '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}'
+    )
 }
 
 /// Acknowledged characters (Unicode scalar values), including pasted runs.
@@ -124,6 +157,11 @@ pub(crate) fn plan_typing(runs: &[Run], profile: &HumanProfile, seed: u64) -> Ve
 }
 
 /// Type using the system clock and an absolute action deadline.
+///
+/// An interruption with acknowledged Shift still held triggers one best-effort
+/// Shift keyup, except for navigation/context-loss errors (which must not send
+/// into a new document). Its budget is the larger of the remaining time and
+/// 250 ms, so this cleanup may exceed the action deadline by at most 250 ms.
 // Preserve the brief's owned ProtocolError interface.
 #[allow(clippy::result_large_err)]
 pub fn type_text<S: InputSink>(
@@ -136,7 +174,9 @@ pub fn type_text<S: InputSink>(
     type_text_with_clock(sink, &SystemClock, text, profile, deadline, seed)
 }
 
-/// Dispatch sequentially; never send cleanup keys into a possibly new document.
+/// Dispatch sequentially, with one best-effort held-Shift release on safe stops.
+/// Navigation/context-loss errors skip cleanup to avoid a new document. Cleanup
+/// may exceed the deadline by at most 250 ms; its result never replaces the stop.
 // Preserve the brief's owned ProtocolError interface.
 #[allow(clippy::result_large_err)]
 pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
@@ -154,16 +194,35 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
         * 1000.0;
     let compressed = compress(&mut events, budget_ms);
     let result = run_paced(sink, clock, &events, deadline);
-    let (sent, reason) = match result {
-        Ok(progress) => (progress.sent, None),
+    let (sent, reason, safe_cleanup) = match result {
+        Ok(progress) => (progress.sent, None, false),
         Err(Stop::Dialog(error, progress) | Stop::Error(error, progress)) => {
-            (progress.sent, Some(error.to_string()))
+            let safe = !navigation_like(&error);
+            (progress.sent, Some(error.to_string()), safe)
         }
         Err(Stop::Deadline(progress)) => (
             progress.sent,
             Some("timeout: typing deadline exhausted".into()),
+            true,
         ),
     };
+    if safe_cleanup {
+        let last_shift = events[..sent]
+            .iter()
+            .rev()
+            .find_map(|event| match &event.ev {
+                Timed::Key(p) if p.code == "ShiftLeft" => Some(p),
+                _ => None,
+            });
+        if let Some(held) = last_shift.filter(|p| p.r#type == "keydown") {
+            let mut release = held.clone();
+            release.r#type = "keyup".into();
+            let budget = deadline
+                .saturating_duration_since(clock.now())
+                .max(Duration::from_millis(250));
+            let _ = sink.key(release, budget);
+        }
+    }
     let mut typed = 0;
     let mut pasted = Vec::new();
     for event in &events[..sent] {
@@ -184,6 +243,27 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
             compressed,
         }),
     }
+}
+
+/// Context destruction/navigation normally arrive as generic Response errors.
+fn navigation_like(error: &ProtocolError) -> bool {
+    if matches!(
+        error.kind,
+        ProtocolErrorKind::FrameDetached
+            | ProtocolErrorKind::Closed
+            | ProtocolErrorKind::Crashed
+            | ProtocolErrorKind::NavigationBecameDownload
+    ) {
+        return true;
+    }
+    if error.kind != ProtocolErrorKind::Response {
+        return false;
+    }
+    let message = error.message.to_ascii_lowercase();
+    crate::api::main_frame::is_context_error(&error.message)
+        || message.contains("context destroyed")
+        || message.contains("navigation")
+        || (message.contains("frame") && message.contains("detached"))
 }
 
 #[cfg(test)]
@@ -214,33 +294,52 @@ mod tests {
             self.now.set(self.now.get().max(t));
         }
     }
-    struct FakeSink {
+    struct FakeSink<'a> {
         attempts: RefCell<Vec<Timed>>,
+        budgets: RefCell<Vec<Duration>>,
         keydowns: Cell<usize>,
         fail: Option<ProtocolErrorKind>,
+        fail_keydown: usize,
+        fail_message: &'static str,
+        expire_after_shift: Option<(&'a FakeClock, Instant)>,
+        fail_cleanup: bool,
     }
-    impl FakeSink {
+    impl FakeSink<'_> {
         fn new(fail: Option<ProtocolErrorKind>) -> Self {
             Self {
                 attempts: RefCell::new(Vec::new()),
+                budgets: RefCell::new(Vec::new()),
                 keydowns: Cell::new(0),
                 fail,
+                fail_keydown: 4,
+                fail_message: "navigation/context destroyed",
+                expire_after_shift: None,
+                fail_cleanup: false,
             }
         }
     }
-    impl InputSink for FakeSink {
+    impl InputSink for FakeSink<'_> {
         fn key(&self, p: KeyEventParams, budget: Duration) -> Result<(), ProtocolError> {
             assert!(!budget.is_zero());
             self.attempts.borrow_mut().push(Timed::Key(p.clone()));
+            self.budgets.borrow_mut().push(budget);
+            if p.code == "ShiftLeft" && p.r#type == "keydown" {
+                if let Some((clock, deadline)) = self.expire_after_shift {
+                    clock.now.set(deadline);
+                }
+            }
+            if p.code == "ShiftLeft" && p.r#type == "keyup" && self.fail_cleanup {
+                return Err(ProtocolError::new(
+                    ProtocolErrorKind::Response,
+                    None,
+                    "cleanup failed",
+                ));
+            }
             if p.r#type == "keydown" && p.key != "Shift" {
                 self.keydowns.set(self.keydowns.get() + 1);
-                if self.keydowns.get() == 4 {
+                if self.keydowns.get() == self.fail_keydown {
                     if let Some(kind) = self.fail {
-                        return Err(ProtocolError::new(
-                            kind,
-                            None,
-                            "navigation/context destroyed",
-                        ));
+                        return Err(ProtocolError::new(kind, None, self.fail_message));
                     }
                 }
             }
@@ -282,6 +381,159 @@ mod tests {
         assert!(matches!(&runs[1], Run::Paste(s) if s == "é"));
         assert!(matches!(&runs[2], Run::Keys(keys) if keys == &vec![char_descriptor(' ')]));
         assert!(matches!(&runs[3], Run::Paste(s) if s == "🙂"));
+    }
+    #[test]
+    fn combining_cluster_is_pasted_before_keys() {
+        assert_eq!(
+            split_runs("e\u{0301}x"),
+            vec![
+                Run::Paste("e\u{0301}".into()),
+                Run::Keys(vec![char_descriptor('x')])
+            ]
+        );
+    }
+    #[test]
+    fn keycap_cluster_is_one_paste() {
+        assert_eq!(
+            split_runs("1\u{FE0F}\u{20E3}"),
+            vec![Run::Paste("1\u{FE0F}\u{20E3}".into())]
+        );
+    }
+    #[test]
+    fn skin_tone_cluster_is_one_paste() {
+        assert_eq!(split_runs("👍🏽"), vec![Run::Paste("👍🏽".into())]);
+    }
+    #[test]
+    fn family_cluster_keeps_neighboring_keys() {
+        assert_eq!(
+            split_runs("a👨‍👩‍👧b"),
+            vec![
+                Run::Keys(vec![char_descriptor('a')]),
+                Run::Paste("👨‍👩‍👧".into()),
+                Run::Keys(vec![char_descriptor('b')])
+            ]
+        );
+    }
+    #[test]
+    fn all_attachment_ranges_and_zwj_move_mapped_base_to_paste() {
+        for mark in [
+            '\u{0300}',
+            '\u{036F}',
+            '\u{1AB0}',
+            '\u{1AFF}',
+            '\u{1DC0}',
+            '\u{1DFF}',
+            '\u{20D0}',
+            '\u{20FF}',
+            '\u{FE20}',
+            '\u{FE2F}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+            '\u{1F3FB}',
+            '\u{1F3FF}',
+        ] {
+            let cluster = format!("a{mark}");
+            assert_eq!(split_runs(&cluster), vec![Run::Paste(cluster)]);
+        }
+        assert_eq!(
+            split_runs("a\u{200D}bx"),
+            vec![
+                Run::Paste("a\u{200D}b".into()),
+                Run::Keys(vec![char_descriptor('x')])
+            ]
+        );
+    }
+    fn assert_shift_cleanup(
+        kind: Option<ProtocolErrorKind>,
+        message: &'static str,
+        deadline_stop: bool,
+        cleanup: bool,
+    ) {
+        let clock = FakeClock::new();
+        let deadline = clock.now() + Duration::from_secs(10);
+        let sink = FakeSink {
+            fail_keydown: 1,
+            fail_message: message,
+            expire_after_shift: deadline_stop.then_some((&clock, deadline)),
+            fail_cleanup: true,
+            ..FakeSink::new(kind)
+        };
+        let error =
+            type_text_with_clock(&sink, &clock, "Ab", &HumanProfile::default(), deadline, 42)
+                .unwrap_err();
+        assert!(
+            matches!(error, TypeError::Stopped { typed: 0, .. }),
+            "{error:?}"
+        );
+        let before_cleanup = if deadline_stop { 1 } else { 2 };
+        let attempts = sink.attempts.borrow();
+        assert_eq!(attempts.len(), before_cleanup + usize::from(cleanup));
+        if cleanup {
+            let Timed::Key(p) = attempts.last().unwrap() else {
+                panic!("expected key")
+            };
+            assert_eq!(
+                (
+                    p.r#type.as_str(),
+                    p.code.as_str(),
+                    p.key.as_str(),
+                    p.key_code,
+                    p.location,
+                    p.text.as_ref(),
+                    p.repeat
+                ),
+                ("keyup", "ShiftLeft", "Shift", 16, 1, None, false)
+            );
+            assert_eq!(
+                *sink.budgets.borrow().last().unwrap(),
+                deadline
+                    .saturating_duration_since(clock.now())
+                    .max(Duration::from_millis(250))
+            );
+        }
+    }
+    #[test]
+    fn dialog_releases_acknowledged_shift_once() {
+        assert_shift_cleanup(
+            Some(ProtocolErrorKind::DialogOpened),
+            "dialog opened",
+            false,
+            true,
+        );
+    }
+    #[test]
+    fn deadline_releases_acknowledged_shift_once() {
+        assert_shift_cleanup(None, "unused", true, true);
+    }
+    #[test]
+    fn non_navigation_error_releases_acknowledged_shift_once() {
+        assert_shift_cleanup(
+            Some(ProtocolErrorKind::Response),
+            "input rejected",
+            false,
+            true,
+        );
+    }
+    #[test]
+    fn navigation_error_does_not_release_shift_into_new_document() {
+        for kind in [
+            ProtocolErrorKind::FrameDetached,
+            ProtocolErrorKind::Closed,
+            ProtocolErrorKind::Crashed,
+            ProtocolErrorKind::NavigationBecameDownload,
+        ] {
+            assert_shift_cleanup(Some(kind), "document unavailable", false, false);
+        }
+        for message in [
+            "execution context was destroyed",
+            "context destroyed",
+            "navigation interrupted input",
+            "frame was detached",
+        ] {
+            assert_shift_cleanup(Some(ProtocolErrorKind::Response), message, false, false);
+        }
     }
     #[test]
     // Retain the acceptance-test name from the task brief.

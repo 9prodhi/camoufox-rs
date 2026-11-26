@@ -24,6 +24,7 @@ use crate::api::selectors::js_query;
 use crate::api::{
     Browser, BrowserOptions, ContextOptions, CookieOptions, DialogInfo, DialogPolicy, MainFrame,
 };
+use crate::cli::deadline;
 use crate::config::LaunchConfig;
 use crate::protocol::client::Connection;
 use crate::protocol::errors::{ProtocolError, ProtocolErrorKind};
@@ -2280,7 +2281,7 @@ impl InstanceManager {
         wait_until: Option<&str>,
     ) -> Result<NavigateOutcome, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.navigate(page_id, url, timeout, wait_until)
+            inst.navigate(page_id, url, deadline::remaining(timeout), wait_until)
         })
     }
 
@@ -2317,7 +2318,13 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.evaluate_scoped(page_id, expression, main_world, frames, timeout)
+            inst.evaluate_scoped(
+                page_id,
+                expression,
+                main_world,
+                frames,
+                deadline::remaining(timeout),
+            )
         })
     }
 
@@ -2346,7 +2353,15 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(Vec<u8>, String, Rect), String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.screenshot(page_id, format, quality, path, selector, clip, timeout)
+            inst.screenshot(
+                page_id,
+                format,
+                quality,
+                path,
+                selector,
+                clip,
+                deadline::remaining(timeout),
+            )
         })
     }
 
@@ -2370,6 +2385,9 @@ impl InstanceManager {
         let mut entry = entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if deadline::expired() {
+            return Err(deadline::QUEUED_TIMEOUT.to_string());
+        }
         let ManagedInstance {
             instance, context, ..
         } = &mut *entry;
@@ -2609,7 +2627,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<String, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.text(page_id, selector, frames, timeout)
+            inst.text(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2623,7 +2641,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<String, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.html(page_id, selector, frames, timeout)
+            inst.html(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2637,7 +2655,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.links(page_id, selector, frames, timeout)
+            inst.links(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2652,7 +2670,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.data(page_id, og, jsonld, meta, timeout)
+            inst.data(page_id, og, jsonld, meta, deadline::remaining(timeout))
         })
     }
 
@@ -2667,7 +2685,9 @@ impl InstanceManager {
         page_id: &str,
         timeout: Duration,
     ) -> Result<(String, String), String> {
-        self.with_instance(instance_id, |inst, _| inst.url(page_id, timeout))
+        self.with_instance(instance_id, |inst, _| {
+            inst.url(page_id, deadline::remaining(timeout))
+        })
     }
 
     /// Go back one history entry.
@@ -2695,7 +2715,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<u128, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.wait_for_selector(page_id, selector, frames, timeout)
+            inst.wait_for_selector(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2726,7 +2746,7 @@ impl InstanceManager {
                 (Some(u), _) => Some(u.to_string()),
                 (None, Some(_)) => None,
                 (None, None) => {
-                    let (page_url, _) = inst.url(page_id, timeout)?;
+                    let (page_url, _) = inst.url(page_id, deadline::remaining(timeout))?;
                     if !page_url.starts_with("http") {
                         return Err(format!(
                             "page {page_id} is at {page_url:?}; pass --url or --domain to \
@@ -2786,7 +2806,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(i32, i32, InteractionOutcome), String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.click_selector(page_id, selector, frames, timeout)
+            inst.click_selector(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2800,7 +2820,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(i32, i32), String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.hover(page_id, selector, frames, timeout)
+            inst.hover(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2815,7 +2835,13 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<String, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.fill(page_id, selector, value, frames, timeout)
+            inst.fill(
+                page_id,
+                selector,
+                value,
+                frames,
+                deadline::remaining(timeout),
+            )
         })
     }
 
@@ -2834,7 +2860,13 @@ impl InstanceManager {
     ) -> Result<(Vec<String>, InteractionOutcome), String> {
         let files = validate_upload_paths(paths)?;
         let outcome = self.with_instance(instance_id, |inst, _| {
-            inst.upload(page_id, selector, paths, frames, timeout)
+            inst.upload(
+                page_id,
+                selector,
+                paths,
+                frames,
+                deadline::remaining(timeout),
+            )
         })?;
         Ok((files, outcome))
     }
@@ -2859,7 +2891,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(), String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.insert_text(page_id, text, frames, timeout)
+            inst.insert_text(page_id, text, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2883,7 +2915,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<InteractionOutcome, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.press(page_id, key, frames, timeout)
+            inst.press(page_id, key, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2898,7 +2930,13 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.select_option(page_id, selector, value, frames, timeout)
+            inst.select_option(
+                page_id,
+                selector,
+                value,
+                frames,
+                deadline::remaining(timeout),
+            )
         })
     }
 
@@ -2911,7 +2949,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.scroll(page_id, selector, timeout)
+            inst.scroll(page_id, selector, deadline::remaining(timeout))
         })
     }
 
@@ -2925,7 +2963,9 @@ impl InstanceManager {
         instance_id: &str,
         timeout: Duration,
     ) -> Result<Vec<serde_json::Value>, String> {
-        self.with_instance(instance_id, |inst, _| Ok(inst.tabs(timeout)))
+        self.with_instance(instance_id, |inst, _| {
+            Ok(inst.tabs(deadline::remaining(timeout)))
+        })
     }
 
     /// Accept or dismiss the pending dialog on a page.

@@ -208,6 +208,7 @@ fn main() {
                         page_id,
                         x,
                         y,
+                        timeout_secs: timeout,
                     },
                     Err(_) => fail(
                         cli.json,

@@ -9,6 +9,10 @@ fn default_timeout() -> u64 {
     30
 }
 
+fn default_timeout_secs() -> u64 {
+    default_timeout()
+}
+
 // ---------------------------------------------------------------------------
 // Request
 // ---------------------------------------------------------------------------
@@ -116,6 +120,8 @@ pub enum DaemonRequest {
         page_id: String,
         x: i32,
         y: i32,
+        #[serde(default = "default_timeout_secs")]
+        timeout_secs: u64,
     },
 
     /// Click the element matching a CSS selector (resolve → scroll → click centre).
@@ -398,6 +404,7 @@ impl DaemonRequest {
             Self::Downloads { wait_secs, .. } => wait_secs.unwrap_or(0).saturating_add(10),
             Self::Navigate { timeout_secs, .. }
             | Self::Evaluate { timeout_secs, .. }
+            | Self::Click { timeout_secs, .. }
             | Self::ClickSelector { timeout_secs, .. }
             | Self::Screenshot { timeout_secs, .. }
             | Self::Text { timeout_secs, .. }
@@ -705,6 +712,7 @@ mod tests {
         let timed = [
             "Navigate",
             "Evaluate",
+            "Click",
             "ClickSelector",
             "Screenshot",
             "Text",
@@ -727,7 +735,7 @@ mod tests {
                 "method": method, "params": {
                     "instance_id": "i", "page_id": "p1", "url": "about:blank",
                     "expression": "1", "selector": "input", "name": "n", "value": "v",
-                    "timeout_secs": 400, "text":"abc", "key":"Enter"
+                    "timeout_secs": 400, "text":"abc", "key":"Enter", "x":1, "y":2
                 }
             }))
             .unwrap();
@@ -738,7 +746,6 @@ mod tests {
             "Ping",
             "List",
             "NewPage",
-            "Click",
             "Cookies",
             "Back",
             "Forward",
@@ -924,6 +931,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn coordinate_click_timeout_defaults_and_round_trips() {
+        let legacy: DaemonRequest = serde_json::from_value(json!({
+            "method": "Click", "params": {
+                "instance_id": "i", "page_id": "p", "x": 10, "y": 10
+            }
+        }))
+        .unwrap();
+        assert_eq!(legacy.timeout_secs(), 30);
+
+        let request: DaemonRequest = serde_json::from_value(json!({
+            "method": "Click", "params": {
+                "instance_id": "i", "page_id": "p", "x": 10, "y": 10,
+                "timeout_secs": 3
+            }
+        }))
+        .unwrap();
+        assert_eq!(request.timeout_secs(), 3);
+        assert_eq!(request.read_timeout(), std::time::Duration::from_secs(33));
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["params"]["timeout_secs"],
+            3
+        );
+    }
+
     /// The selector-click variant is distinct from the coordinate `Click`, so
     /// the legacy coordinate form cannot be mistaken for it on the wire.
     #[test]
@@ -933,6 +965,7 @@ mod tests {
             page_id: "p1".into(),
             x: 10,
             y: 20,
+            timeout_secs: 30,
         })
         .expect("serialize");
         let sel = serde_json::to_string(&DaemonRequest::ClickSelector {

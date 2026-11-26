@@ -10,11 +10,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
 
+use crate::cli::deadline;
 use crate::cli::instance::{InstanceManager, LaunchOptions, LaunchedInstance};
 use crate::cli::ipc::{DaemonRequest, DaemonResponse};
 
@@ -258,25 +259,28 @@ fn handle_connection(
         Ok(_) if !line.ends_with('\n') => {
             DaemonResponse::err("request line too large or missing newline")
         }
-        Ok(_) => match serde_json::from_str::<DaemonRequest>(&line) {
-            Ok(request) => {
-                if matches!(request, DaemonRequest::Shutdown) {
-                    waiters
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(writer);
-                    manager.begin_shutdown();
-                    stop.store(true, Ordering::Release);
-                    return Ok(());
+        Ok(_) => {
+            let received_at = Instant::now();
+            match serde_json::from_str::<DaemonRequest>(&line) {
+                Ok(request) => {
+                    if matches!(request, DaemonRequest::Shutdown) {
+                        waiters
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(writer);
+                        manager.begin_shutdown();
+                        stop.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        DaemonResponse::err("daemon shutting down")
+                    } else {
+                        dispatch_guarded(request, manager, received_at)
+                    }
                 }
-                if stop.load(Ordering::Acquire) {
-                    DaemonResponse::err("daemon shutting down")
-                } else {
-                    dispatch_guarded(request, manager)
-                }
+                Err(e) => DaemonResponse::err(format!("invalid request: {e}")),
             }
-            Err(e) => DaemonResponse::err(format!("invalid request: {e}")),
-        },
+        }
         Err(e) => return Err(format!("read error: {e}")),
     };
     serde_json::to_writer(&mut writer, &response).map_err(|e| e.to_string())?;
@@ -303,11 +307,15 @@ fn launch_success_data(result: LaunchedInstance) -> serde_json::Value {
     data
 }
 
-fn dispatch_guarded(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
+fn dispatch_guarded(
+    request: DaemonRequest,
+    mgr: &InstanceManager,
+    received_at: Instant,
+) -> DaemonResponse {
     if mgr.is_closing() && !matches!(request, DaemonRequest::Shutdown) {
         return DaemonResponse::err("daemon shutting down");
     }
-    dispatch(request, mgr)
+    dispatch(request, mgr, received_at)
 }
 
 fn with_dialog(
@@ -320,9 +328,10 @@ fn with_dialog(
     value
 }
 
-fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
+fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant) -> DaemonResponse {
     // Derive the duration once; instance-scoped locking lives in the manager.
     let timeout = Duration::from_secs(request.timeout_secs());
+    let _deadline = deadline::enter(received_at + timeout);
     match request {
         DaemonRequest::Ping => DaemonResponse::ok(json!({"instance_count": mgr.instance_count()})),
         DaemonRequest::List => DaemonResponse::ok(json!({"instances": mgr.list()})),
@@ -360,7 +369,7 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
             let result = mgr.evaluate_scoped(&instance_id, &page_id, &expression, main_world, &frames, timeout);
             respond(result.map(|result| json!({"result": result})))
         },
-        DaemonRequest::Click { instance_id, page_id, x, y } => {
+        DaemonRequest::Click { instance_id, page_id, x, y, .. } => {
             let log = mgr.download_log(&instance_id);
             let seq = log.as_ref().map(|l| l.snapshot().0);
             let res = mgr.click(&instance_id, &page_id, x, y);
@@ -544,7 +553,7 @@ mod tests {
     fn requests_during_shutdown_are_refused() {
         let manager = InstanceManager::new();
         manager.begin_shutdown();
-        let response = dispatch_guarded(DaemonRequest::List, &manager);
+        let response = dispatch_guarded(DaemonRequest::List, &manager, Instant::now());
         assert!(!response.ok);
         assert_eq!(serde_json::to_value(&response).unwrap()["kind"], "daemon");
         assert!(format!("{response:?}").contains("daemon shutting down"));

@@ -46,14 +46,24 @@ pub enum MouseError {
     Invalid(String),
 }
 
-/// Choose a seeded point inside a finite, nonnegative target rectangle.
+/// Choose a seeded integer point inside the target's margin where one fits.
+/// Axes with no integer in the margin retain continuous sampling.
 pub fn aim_point(target: &TargetBox, rng_seed: u64) -> (f64, f64) {
     let margin = 2.0_f64.min(target.w / 4.0).min(target.h / 4.0);
     let mut rng = SeededRng::new(rng_seed);
-    (
-        target.x + margin + (target.w - 2.0 * margin) * rng.uniform(),
-        target.y + margin + (target.h - 2.0 * margin) * rng.uniform(),
-    )
+    let mut axis = |origin: f64, size: f64| {
+        let lo = origin + margin;
+        let hi = origin + size - margin;
+        let first = lo.ceil();
+        let last = hi.floor();
+        let draw = rng.uniform();
+        if first <= last {
+            first + (draw * (last - first + 1.0)).floor()
+        } else {
+            lo + (size - 2.0 * margin) * draw
+        }
+    };
+    (axis(target.x, target.w), axis(target.y, target.h))
 }
 
 /// Plan an unheld move ending on the aim pixel, at whole interval slots.
@@ -710,14 +720,70 @@ mod tests {
             w: 3.0,
             h: 3.0,
         };
+        let mut xs = std::collections::BTreeSet::new();
+        let mut ys = std::collections::BTreeSet::new();
         for seed in 0..10_000 {
             let (x, y) = aim_point(&target, seed);
-            assert!((10.75..=12.25).contains(&x), "seed {seed}: {x}");
-            assert!((20.75..=22.25).contains(&y), "seed {seed}: {y}");
+            assert!((10.0..13.0).contains(&x), "seed {seed}: {x}");
+            assert!((20.0..23.0).contains(&y), "seed {seed}: {y}");
+            assert!((10.75..=12.25).contains(&x.floor()), "seed {seed}: {x}");
+            assert!((20.75..=22.25).contains(&y.floor()), "seed {seed}: {y}");
+            assert_eq!((x, y), (x.floor(), y.floor()), "integer point, seed {seed}");
+            xs.insert(x as i32);
+            ys.insert(y as i32);
         }
-        assert_ne!(aim_point(&target, 1), aim_point(&target, 2));
+        assert!(
+            xs.len() > 1 && ys.len() > 1,
+            "both axes must choose more than one point"
+        );
         assert_eq!(aim_point(&target, 42), aim_point(&target, 42));
     }
+    #[test]
+    fn aim_pixel_inside_fractional_tiny_target() {
+        for (x, y) in [(10.1, 20.1), (10.9, 20.9)] {
+            let target = TargetBox {
+                x,
+                y,
+                w: 3.0,
+                h: 3.0,
+            };
+            // Both axes have an integer point inside the 0.75 px margin.
+            let (lo_x, hi_x) = (x + 0.75, x + 2.25);
+            let (lo_y, hi_y) = (y + 0.75, y + 2.25);
+            for seed in 0..10_000 {
+                let (ax, ay) = aim_point(&target, seed);
+                let (px, py) = (ax.floor(), ay.floor());
+                assert!(
+                    lo_x <= px && px <= hi_x,
+                    "seed {seed}, target {target:?}: aim x {ax}, press x {px}"
+                );
+                assert!(
+                    lo_y <= py && py <= hi_y,
+                    "seed {seed}, target {target:?}: aim y {ay}, press y {py}"
+                );
+                assert!(x <= px && px < x + target.w);
+                assert!(y <= py && py < y + target.h);
+                assert_eq!((ax, ay), (px, py), "integer point, seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn aim_point_preserves_continuous_axis_without_integer() {
+        let target = TargetBox {
+            x: 10.1,
+            y: 20.1,
+            w: 3.0,
+            h: 0.2,
+        };
+        for seed in 0..100 {
+            let (x, y) = aim_point(&target, seed);
+            assert_eq!(x, x.floor(), "x has integer points in its margin");
+            assert!((11.0..=13.0).contains(&x));
+            assert!((20.15..20.25).contains(&y), "seed {seed}: {y}");
+        }
+    }
+
     #[test]
     fn zero_distance_presses_in_place() {
         let clock = FakeClock::new();

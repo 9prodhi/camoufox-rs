@@ -74,7 +74,13 @@ browser_tier() {
         return
     fi
     if [[ "$tier" == pbt-browser ]]; then
-        (cd pbt && CAMOUFOX_BIN="$browser" cargo test --features browser -- --ignored --test-threads=1)
+        # Browser-tier targets only (ruling R19): never the F-* finding
+        # reproducers, which assert desired behaviour and stay red until fixed.
+        local targets=() file
+        for file in pbt/tests/drag_shape.rs pbt/tests/browser_*.rs; do
+            [[ -f "$file" && "$file" != */browser_support.rs ]] && targets+=(--test "$(basename "$file" .rs)")
+        done
+        (cd pbt && CAMOUFOX_BIN="$browser" cargo test --features browser "${targets[@]}" -- --ignored --test-threads=1)
         return
     fi
     features=cli

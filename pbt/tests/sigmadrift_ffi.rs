@@ -1,28 +1,10 @@
 use camoufox_pbt::sigmadrift::{
     generate, reference_metrics, windmouse, Point, RefMetrics, SdConfig, SdError,
 };
-use sha2::{Digest, Sha256};
-use std::{num::NonZeroU64, path::Path};
+use std::num::NonZeroU64;
 
 fn nz(seed: u64) -> NonZeroU64 {
     NonZeroU64::new(seed).unwrap()
-}
-
-fn sha256_hex(path: &str) -> String {
-    let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-#[test]
-fn vendored_files_are_unmodified() {
-    assert_eq!(
-        sha256_hex("vendor/sigmadrift/motor_synergy.h"),
-        "0e74eb418c41b3d358559455a1c5ffae2b39daa0876fda0fc4ae4b3b3893e29f"
-    );
-    assert_eq!(
-        sha256_hex("vendor/sigmadrift/LICENSE"),
-        "98d078dd4549a7873ccc9eca4055513e44132aef9a54405b3109d24bae5663ce"
-    );
 }
 
 #[test]

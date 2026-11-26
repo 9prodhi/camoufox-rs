@@ -10,14 +10,8 @@ license = "MIT"
 [workspace]
 
 [dependencies]
-camoufox = { path = ".." }
-ephyra = { path = "../../ephyra/crates/ephyra" }
-
-[build-dependencies]
-cc = "1"
-
-[dev-dependencies]
-sha2 = "0.10"
+camoufox = { path = "..", features = ["humanize"] }
+ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "3983b2e339ac5f6b843bef62c7fa6a88eba75370" }
 
 [profile.release]
 debug-assertions = true

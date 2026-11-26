@@ -1545,7 +1545,16 @@ impl MainFrame {
     ///
     /// Returns a [`ProtocolError`] if the command fails.
     pub fn dispatch_wheel_event(&self, params: WheelEventParams) -> Result<(), ProtocolError> {
-        self.session().send(
+        self.dispatch_wheel_event_with_timeout(params, Duration::from_secs(60))
+    }
+
+    /// Dispatch a wheel event within an explicit command budget.
+    pub fn dispatch_wheel_event_with_timeout(
+        &self,
+        params: WheelEventParams,
+        timeout: Duration,
+    ) -> Result<(), ProtocolError> {
+        self.session().send_with_timeout(
             "Page.dispatchWheelEvent",
             json!({
                 "x": params.x,
@@ -1555,6 +1564,7 @@ impl MainFrame {
                 "deltaZ": params.delta_z,
                 "modifiers": params.modifiers,
             }),
+            timeout,
         )?;
         Ok(())
     }
@@ -2912,6 +2922,71 @@ mod tests {
             sent["params"],
             json!({"frameId":"child", "objectId":"input-object", "files":["/tmp/fixture.txt"]})
         );
+        h.closed.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn dispatch_wheel_event_with_timeout_uses_budget_and_payload() {
+        let h = build_mock_frame("wheel-timeout", "main");
+        let started = Instant::now();
+        let error = h
+            .frame
+            .dispatch_wheel_event_with_timeout(
+                WheelEventParams {
+                    x: 12,
+                    y: 34,
+                    delta_x: -5.0,
+                    delta_y: 100.0,
+                    delta_z: 2.0,
+                    modifiers: 4,
+                },
+                Duration::from_millis(30),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ProtocolErrorKind::Timeout);
+        assert_eq!(error.method.as_deref(), Some("Page.dispatchWheelEvent"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let sent = h.out_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(sent["method"], "Page.dispatchWheelEvent");
+        assert_eq!(
+            sent["params"],
+            json!({"x":12, "y":34, "deltaX":-5.0, "deltaY":100.0, "deltaZ":2.0, "modifiers":4})
+        );
+        h.closed.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn dispatch_wheel_event_default_waits_for_acknowledgment() {
+        let h = build_mock_frame("wheel-default", "main");
+        let responder = std::thread::spawn(move || {
+            let sent = h.out_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(sent["method"], "Page.dispatchWheelEvent");
+            assert_eq!(
+                sent["params"],
+                json!({"x":-1, "y":2, "deltaX":0.0, "deltaY":-100.0, "deltaZ":0.0, "modifiers":0})
+            );
+            h.in_tx
+                .send(RawMessage {
+                    id: sent["id"].as_i64(),
+                    method: None,
+                    params: None,
+                    result: Some(json!({})),
+                    error: None,
+                    session_id: Some("wheel-default".into()),
+                })
+                .unwrap();
+        });
+        h.frame
+            .dispatch_wheel_event(WheelEventParams {
+                x: -1,
+                y: 2,
+                delta_x: 0.0,
+                delta_y: -100.0,
+                delta_z: 0.0,
+                modifiers: 0,
+            })
+            .unwrap();
+        responder.join().unwrap();
         h.closed.store(true, Ordering::SeqCst);
     }
 

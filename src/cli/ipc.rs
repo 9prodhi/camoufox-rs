@@ -55,6 +55,10 @@ pub enum DaemonRequest {
     /// Launch a new browser instance.
     Launch {
         #[serde(default)]
+        no_humanize: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        humanize_profile: Option<std::path::PathBuf>,
+        #[serde(default)]
         headless: Option<bool>,
         #[serde(default)]
         executable: Option<String>,
@@ -773,6 +777,8 @@ mod tests {
             assert_eq!(request.read_timeout().as_secs(), 105);
         }
         let launch = DaemonRequest::Launch {
+            no_humanize: false,
+            humanize_profile: None,
             headless: None,
             executable: None,
             downloads_dir: None,
@@ -801,6 +807,8 @@ mod tests {
     #[test]
     fn launch_profile_dir_wire_shape_and_round_trip() {
         let launch = |profile_dir: Option<&str>| DaemonRequest::Launch {
+            no_humanize: false,
+            humanize_profile: None,
             headless: Some(true),
             executable: None,
             downloads_dir: None,

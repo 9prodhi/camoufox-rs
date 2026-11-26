@@ -1,8 +1,5 @@
 //! Resampling and deadline-based dispatch for humanized input.
 
-// These crate-private interfaces are consumed by the subsequent input planners.
-#![allow(dead_code)]
-
 use super::sigmadrift::Point;
 use crate::api::main_frame::{KeyEventParams, MainFrame, MouseEventParams, WheelEventParams};
 use crate::protocol::errors::{ProtocolError, ProtocolErrorKind};
@@ -15,6 +12,57 @@ pub trait InputSink {
     fn wheel(&self, p: WheelEventParams, budget: Duration) -> Result<(), ProtocolError>;
     fn insert_text(&self, text: &str, budget: Duration) -> Result<(), ProtocolError>;
     fn evaluate(&self, expr: &str, budget: Duration) -> Result<serde_json::Value, ProtocolError>;
+    /// Best-effort held-input cleanup may use a separate, bounded grace budget.
+    fn cleanup_mouse(&self, p: MouseEventParams, budget: Duration) -> Result<(), ProtocolError> {
+        self.mouse(p, budget)
+    }
+    fn cleanup_key(&self, p: KeyEventParams, budget: Duration) -> Result<(), ProtocolError> {
+        self.key(p, budget)
+    }
+    fn cleanup_evaluate(
+        &self,
+        expr: &str,
+        budget: Duration,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        self.evaluate(expr, budget)
+    }
+    /// Frame adapters can translate viewport coordinates for selector geometry.
+    fn target_box(
+        &self,
+        selector: &str,
+        budget: Duration,
+    ) -> Result<super::mouse::TargetBox, ProtocolError> {
+        let query = crate::api::selectors::js_query(selector);
+        let expr=format!("(() => {{const el={query};if(!el)return null;const r=el.getBoundingClientRect();return {{x:r.x,y:r.y,w:r.width,h:r.height}};}})()");
+        let raw = super::humanizer::value(self.evaluate(&expr, budget)?)?;
+        let n = |k| {
+            raw.get(k)
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(|| {
+                    ProtocolError::response_msg(
+                        "humanize",
+                        format!("selector not found: {selector}"),
+                    )
+                })
+        };
+        Ok(super::mouse::TargetBox {
+            x: n("x")?,
+            y: n("y")?,
+            w: n("w")?,
+            h: n("h")?,
+        })
+    }
+    fn hit_test(
+        &self,
+        selector: &str,
+        x: i32,
+        y: i32,
+        budget: Duration,
+    ) -> Result<bool, ProtocolError> {
+        Ok(super::humanizer::value(
+            self.evaluate(&super::mouse::hit_test_expr(selector, x, y), budget)?,
+        )? == true)
+    }
 }
 
 impl InputSink for MainFrame {
@@ -58,8 +106,10 @@ impl Clock for SystemClock {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Timed {
+    Pause,
     Mouse(MouseEventParams),
     Key(KeyEventParams),
+    #[allow(dead_code)] // Wheel timing is handled by the feedback-driven scroll planner.
     Wheel(WheelEventParams),
     Text(String),
 }
@@ -184,6 +234,7 @@ pub(crate) fn run_paced<S: InputSink, C: Clock>(
         }
         let budget = deadline.duration_since(now);
         let result = match &event.ev {
+            Timed::Pause => Ok(()),
             Timed::Mouse(p) => sink.mouse(p.clone(), budget),
             Timed::Key(p) => sink.key(p.clone(), budget),
             Timed::Wheel(p) => sink.wheel(p.clone(), budget),

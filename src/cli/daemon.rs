@@ -301,6 +301,11 @@ fn respond<T: Serialize>(result: Result<T, String>) -> DaemonResponse {
 fn launch_success_data(result: LaunchedInstance) -> serde_json::Value {
     let mut data =
         json!({"instance_id": result.instance_id, "version": result.version, "pid": result.pid});
+    data["humanize"] = json!(if result.humanize { "on" } else { "off" });
+    data["move_interval_ms"] = json!(result.move_interval_ms);
+    if result.move_interval_ms == 8.0 {
+        data["warnings"] = json!(["running at 125 Hz (official Camoufox move interval 8 ms)"]);
+    }
     if let Some(path) = result.profile_dir {
         data["profile_dir"] = json!(path.to_string_lossy());
     }
@@ -318,7 +323,7 @@ fn dispatch_guarded(
     dispatch(request, mgr, received_at)
 }
 
-fn with_dialog(
+pub(crate) fn with_dialog(
     mut value: serde_json::Value,
     outcome: crate::cli::instance::InteractionOutcome,
 ) -> serde_json::Value {
@@ -332,6 +337,10 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant)
     // Derive the duration once; instance-scoped locking lives in the manager.
     let timeout = Duration::from_secs(request.timeout_secs());
     let _deadline = deadline::enter(received_at + timeout);
+    #[cfg(feature = "humanize")]
+    if let Some(response) = mgr.humanized_request(&request, timeout) {
+        return response;
+    }
     match request {
         DaemonRequest::Ping => DaemonResponse::ok(json!({"instance_count": mgr.instance_count()})),
         DaemonRequest::List => DaemonResponse::ok(json!({"instances": mgr.list()})),
@@ -341,6 +350,8 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant)
         DaemonRequest::ReplayStart { instance_id, page_id, dir, match_body } => respond(mgr.replay_start(&instance_id, &page_id, &dir, match_body)),
         DaemonRequest::ReplayStop { instance_id, page_id } => respond(mgr.replay_stop(&instance_id, &page_id)),
         DaemonRequest::Launch {
+            no_humanize,
+            humanize_profile,
             headless,
             executable,
             downloads_dir,
@@ -349,6 +360,7 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant)
             profile_dir,
         } => respond(
             mgr.launch_with_result(&LaunchOptions {
+                humanize: if no_humanize { super::instance::HumanizeChoice::Off } else { humanize_profile.map_or(super::instance::HumanizeChoice::Default, super::instance::HumanizeChoice::Profile) },
                 headless,
                 executable,
                 downloads_dir,
@@ -486,6 +498,8 @@ mod tests {
     fn launch_success_formats_non_utf8_profile_without_panicking() {
         use std::os::unix::ffi::OsStringExt;
         let data = launch_success_data(LaunchedInstance {
+            humanize: false,
+            move_interval_ms: 8.0,
             instance_id: "00000001".into(),
             version: None,
             pid: 123,
@@ -498,6 +512,8 @@ mod tests {
             json!({
                 "instance_id": "00000001", "version": null, "pid": 123,
                 "profile_dir": "/profile-\u{fffd}",
+                "humanize":"off", "move_interval_ms":8.0,
+                "warnings":["running at 125 Hz (official Camoufox move interval 8 ms)"],
             })
         );
     }
@@ -629,6 +645,8 @@ mod tests {
         let profile = temp.path().join("nested").join("profile");
         let launch = |profile_dir: &str| {
             daemon.request(DaemonRequest::Launch {
+                no_humanize: false,
+                humanize_profile: None,
                 headless: Some(true),
                 // A nonexistent executable keeps the test browser-free while
                 // proving profile handling ran first.

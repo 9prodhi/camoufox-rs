@@ -193,7 +193,8 @@ impl ErrorKind {
         if page_detail == Some("not found") {
             return Self::PageNotFound;
         }
-        if message.starts_with("invalid argument: ")
+        if message == "this camoufox binary was built without the humanize feature"
+            || message.starts_with("invalid argument: ")
             || message.starts_with("invalid selector ")
             || message.starts_with("invalid selector: ")
             || message.starts_with("unknown key ")

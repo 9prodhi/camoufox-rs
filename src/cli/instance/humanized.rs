@@ -1,0 +1,447 @@
+//! CLI adapter. The raw action implementations remain the fallback dispatcher.
+use super::*;
+use crate::api::input::{
+    interval, mouse::TargetBox, pacing::InputSink, wheel::ScrollGoal, ActionReport, HumanizeError,
+    Humanizer,
+};
+use crate::cli::ipc::{DaemonRequest, DaemonResponse};
+use serde_json::Value;
+use std::time::Instant;
+
+struct ScopedSink {
+    frame: Arc<MainFrame>,
+    frame_id: Option<String>,
+    ancestors: Vec<(String, String)>,
+}
+impl InputSink for ScopedSink {
+    // Explicit cleanup grace bypasses the request cap, but retains its own
+    // <=250 ms overrun budget and the facade's document-token check.
+    fn cleanup_mouse(&self, p: MouseEventParams, b: Duration) -> Result<(), ProtocolError> {
+        InputSink::mouse(self.frame.as_ref(), p, b)
+    }
+    fn cleanup_key(&self, p: KeyEventParams, b: Duration) -> Result<(), ProtocolError> {
+        InputSink::key(self.frame.as_ref(), p, b)
+    }
+    fn cleanup_evaluate(&self, e: &str, b: Duration) -> Result<Value, ProtocolError> {
+        match &self.frame_id {
+            Some(fid) => self.frame.evaluate_in_frame_raw(fid, e, true, b),
+            None => InputSink::evaluate(self.frame.as_ref(), e, b),
+        }
+    }
+    fn mouse(&self, p: MouseEventParams, b: Duration) -> Result<(), ProtocolError> {
+        InputSink::mouse(self.frame.as_ref(), p, deadline::remaining(b))
+    }
+    fn key(&self, p: KeyEventParams, b: Duration) -> Result<(), ProtocolError> {
+        InputSink::key(self.frame.as_ref(), p, deadline::remaining(b))
+    }
+    fn wheel(&self, p: crate::api::WheelEventParams, b: Duration) -> Result<(), ProtocolError> {
+        InputSink::wheel(self.frame.as_ref(), p, deadline::remaining(b))
+    }
+    fn insert_text(&self, t: &str, b: Duration) -> Result<(), ProtocolError> {
+        InputSink::insert_text(self.frame.as_ref(), t, deadline::remaining(b))
+    }
+    fn evaluate(&self, e: &str, b: Duration) -> Result<Value, ProtocolError> {
+        match &self.frame_id {
+            Some(fid) => self
+                .frame
+                .evaluate_in_frame_raw(fid, e, true, deadline::remaining(b)),
+            None => InputSink::evaluate(self.frame.as_ref(), e, deadline::remaining(b)),
+        }
+    }
+    fn target_box(&self, selector: &str, b: Duration) -> Result<TargetBox, ProtocolError> {
+        let end = Instant::now() + deadline::remaining(b);
+        let q = js_query(selector);
+        let raw=self.evaluate(&format!("(() => {{const el={q};if(!el)return null;const r=el.getBoundingClientRect();return {{x:r.x,y:r.y,w:r.width,h:r.height}};}})()"),end.saturating_duration_since(Instant::now()))?;
+        let v = checked(raw)?;
+        let n = |k| {
+            v.get(k).and_then(Value::as_f64).ok_or_else(|| {
+                ProtocolError::response_msg("humanize", format!("selector not found: {selector}"))
+            })
+        };
+        let mut affine = [0., 0., 1., 1.];
+        // Parents can move during a humanized approach. Measure every hop again.
+        for (parent, selector) in &self.ancestors {
+            let [x, y, sx, sy] = self.frame_geometry(parent, selector, end)?;
+            affine = [
+                affine[0] + x * affine[2],
+                affine[1] + y * affine[3],
+                affine[2] * sx,
+                affine[3] * sy,
+            ];
+        }
+        let [x, y, sx, sy] = affine;
+        Ok(TargetBox {
+            x: x + n("x")? * sx,
+            y: y + n("y")? * sy,
+            w: n("w")? * sx,
+            h: n("h")? * sy,
+        })
+    }
+    fn hit_test(&self, selector: &str, x: i32, y: i32, b: Duration) -> Result<bool, ProtocolError> {
+        let end = Instant::now() + deadline::remaining(b);
+        let (mut x, mut y) = (f64::from(x), f64::from(y));
+        for (parent, selector) in &self.ancestors {
+            let expr = crate::api::input::mouse::hit_test_expr(
+                selector,
+                x.round() as i32,
+                y.round() as i32,
+            );
+            if checked(self.frame.evaluate_in_frame_raw(
+                parent,
+                &expr,
+                true,
+                deadline::remaining(end.saturating_duration_since(Instant::now())),
+            )?)? != true
+            {
+                return Ok(false);
+            }
+            let [ox, oy, sx, sy] = self.frame_geometry(parent, selector, end)?;
+            x = (x - ox) / sx;
+            y = (y - oy) / sy;
+        }
+        let expr =
+            crate::api::input::mouse::hit_test_expr(selector, x.round() as i32, y.round() as i32);
+        Ok(checked(self.evaluate(&expr, end.saturating_duration_since(Instant::now()))?)? == true)
+    }
+}
+impl ScopedSink {
+    fn frame_geometry(
+        &self,
+        parent: &str,
+        selector: &str,
+        end: Instant,
+    ) -> Result<[f64; 4], ProtocolError> {
+        let q = js_query(selector);
+        let expr=format!("(() => {{const el={q};if(!el)return null;const r=el.getBoundingClientRect();const cs=getComputedStyle(el);const sx=r.width/el.offsetWidth,sy=r.height/el.offsetHeight;return [r.x+((el.clientLeft||0)+(parseFloat(cs.paddingLeft)||0))*sx,r.y+((el.clientTop||0)+(parseFloat(cs.paddingTop)||0))*sy,sx,sy];}})()");
+        let v = checked(self.frame.evaluate_in_frame_raw(
+            parent,
+            &expr,
+            true,
+            deadline::remaining(end.saturating_duration_since(Instant::now())),
+        )?)?;
+        let n = |i| {
+            v.get(i)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| {
+                    ProtocolError::response_msg(
+                        "humanize",
+                        format!("--frame {selector}: iframe is not rendered"),
+                    )
+                })
+        };
+        let geometry = [n(0)?, n(1)?, n(2)?, n(3)?];
+        if geometry[2] <= 0.0 || geometry[3] <= 0.0 {
+            return Err(ProtocolError::response_msg(
+                "humanize",
+                format!("--frame {selector}: iframe is not rendered"),
+            ));
+        }
+        Ok(geometry)
+    }
+}
+
+fn checked(raw: Value) -> Result<Value, ProtocolError> {
+    if let Some(e) = raw.get("exceptionDetails") {
+        return Err(crate::api::selectors::selector_exception(e));
+    }
+    Ok(raw
+        .pointer("/result/value")
+        .or_else(|| raw.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+fn report_data(mut data: Value, report: ActionReport) -> Value {
+    if let Value::Object(fields) = serde_json::to_value(report).expect("report JSON") {
+        data.as_object_mut().unwrap().extend(fields);
+    }
+    data
+}
+fn failure(error: HumanizeError, request: &DaemonRequest) -> DaemonResponse {
+    let (kind, reason, progress) = match error {
+        HumanizeError::Timeout => (
+            "timeout".to_owned(),
+            "timeout: humanized input deadline exceeded".to_owned(),
+            json!({}),
+        ),
+        HumanizeError::Covered(reason) => ("selector_not_found".to_owned(), reason, json!({})),
+        HumanizeError::Stopped {
+            reason,
+            mut progress,
+        } => {
+            let kind = progress
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("other")
+                .to_owned();
+            progress.as_object_mut().unwrap().remove("kind");
+            (kind, reason, progress)
+        }
+        HumanizeError::Protocol(e) => return DaemonResponse::err(e.message),
+        HumanizeError::Dialog(e) => {
+            let metadata = e
+                .data
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_default();
+            let mut value = match request {
+                DaemonRequest::Click { x, y, .. } => json!({"clicked":true,"x":x,"y":y}),
+                DaemonRequest::ClickSelector { selector, .. } => {
+                    json!({"clicked":true,"selector":selector})
+                }
+                DaemonRequest::Hover { selector, .. } => {
+                    json!({"hovered":true,"selector":selector})
+                }
+                DaemonRequest::Fill {
+                    selector, value, ..
+                } => json!({"filled":true,"selector":selector,"value":value}),
+                DaemonRequest::Type { text, .. } => json!({"typed":text}),
+                DaemonRequest::Press { key, .. } => json!({"pressed":key}),
+                _ => json!({}),
+            };
+            if let Some(Value::Object(progress)) = metadata.get("progress") {
+                value.as_object_mut().unwrap().extend(progress.clone());
+            }
+            if let Some(point) = value
+                .get("last_point")
+                .and_then(Value::as_array)
+                .filter(|p| p.len() == 2)
+                .cloned()
+            {
+                value["x"] = point[0].clone();
+                value["y"] = point[1].clone();
+            }
+            let dialog = metadata
+                .get("dialog")
+                .cloned()
+                .and_then(|d| serde_json::from_value(d).ok());
+            let value = crate::cli::daemon::with_dialog(value, InteractionOutcome { dialog });
+            return DaemonResponse::ok(value);
+        }
+    };
+    let mut response = DaemonResponse::err(reason);
+    response.kind = Some(kind);
+    if progress.as_object().is_some_and(|o| !o.is_empty()) {
+        response.data = Some(progress);
+    }
+    response
+}
+impl Instance {
+    fn human_sink(
+        &self,
+        page_id: &str,
+        frames: &[String],
+        cap: Duration,
+    ) -> Result<ScopedSink, String> {
+        let frame = Arc::clone(&self.page(page_id)?.main_frame);
+        let mut fid = frame.frame_id();
+        let mut ancestors = Vec::new();
+        for selector in frames {
+            ancestors.push((fid.clone(), selector.clone()));
+            fid = frame
+                .resolve_child_frame(&fid, selector, deadline::remaining(cap))
+                .map_err(|e| scoped_error(frames, e))?;
+        }
+        Ok(ScopedSink {
+            frame,
+            frame_id: if frames.is_empty() { None } else { Some(fid) },
+            ancestors,
+        })
+    }
+}
+impl InstanceManager {
+    /// Return None for raw instances, preserving their original dispatch path.
+    pub(crate) fn humanized_request(
+        &self,
+        request: &DaemonRequest,
+        cap: Duration,
+    ) -> Option<DaemonResponse> {
+        use DaemonRequest::*;
+        let (instance_id, page_id, frames) = match request {
+            Click {
+                instance_id,
+                page_id,
+                ..
+            }
+            | Scroll {
+                instance_id,
+                page_id,
+                ..
+            } => (instance_id, page_id, &[][..]),
+            ClickSelector {
+                instance_id,
+                page_id,
+                frames,
+                ..
+            }
+            | Hover {
+                instance_id,
+                page_id,
+                frames,
+                ..
+            }
+            | Fill {
+                instance_id,
+                page_id,
+                frames,
+                ..
+            }
+            | Type {
+                instance_id,
+                page_id,
+                frames,
+                ..
+            }
+            | Press {
+                instance_id,
+                page_id,
+                frames,
+                ..
+            } => (instance_id, page_id, frames.as_slice()),
+            _ => return None,
+        };
+        let log = self.download_log(instance_id);
+        let seq = log.as_ref().map(|l| l.snapshot().0);
+        let result = self.with_instance(instance_id, |inst, _| {
+            let Some(profile) = inst.human_profile.clone() else {
+                return Ok(None);
+            };
+            let _selectors = crate::api::selectors::SelectorScope::enter();
+            let end = Instant::now() + deadline::remaining(cap);
+            // Preserve the established frame bring-into-view path (R5).
+            if !frames.is_empty() {
+                match request {
+                    ClickSelector { selector, .. }
+                    | Hover { selector, .. }
+                    | Fill { selector, .. } => {
+                        inst.pointer_position(page_id, selector, frames, deadline::remaining(cap))?;
+                    }
+                    _ => {}
+                }
+            }
+            let sink = inst.human_sink(page_id, frames, deadline::remaining(cap))?;
+            match request {
+                Type { .. } | Press { .. } => {
+                    inst.focus_frame(page_id, frames, deadline::remaining(cap))?
+                }
+                Fill { .. } if !frames.is_empty() => {
+                    inst.resolve_frames_with_focus(page_id, frames, deadline::remaining(cap), true)
+                        .map_err(|e| scoped_error(frames, e))?;
+                }
+                _ => {}
+            }
+            let interval = interval::declared(inst.browser.move_interval_ms());
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let humanizer = inst
+                .humanizers
+                .entry(page_id.clone())
+                .or_insert_with(|| Humanizer::new(profile, interval, seed));
+            let result = run(humanizer, &sink, request, end).map(|mut value| {
+                if let Some(dialog) = sink.frame.pending_dialog() {
+                    value["dialog"] = json!(dialog);
+                }
+                value
+            });
+            Ok(Some(result))
+        });
+        match result {
+            Ok(None) => None,
+            Err(e) => Some(DaemonResponse::err(e)),
+            Ok(Some(Err(e))) => Some(failure(e, request)),
+            Ok(Some(Ok(mut data))) => {
+                if matches!(request, Click { .. } | ClickSelector { .. }) {
+                    if let (Some(log), Some(seq)) = (log, seq) {
+                        let mut downloads = log.since(seq);
+                        if !downloads.is_empty() {
+                            self.populate_download_pages(instance_id, &mut downloads);
+                            data["downloads"] = json!(downloads);
+                        }
+                    }
+                }
+                Some(DaemonResponse::ok(data))
+            }
+        }
+    }
+}
+fn run(
+    h: &mut Humanizer,
+    sink: &ScopedSink,
+    request: &DaemonRequest,
+    end: Instant,
+) -> Result<Value, HumanizeError> {
+    use DaemonRequest::*;
+    let dummy = TargetBox {
+        x: 0.,
+        y: 0.,
+        w: 0.,
+        h: 0.,
+    };
+    match request {
+        Click { x, y, .. } => {
+            let report = h.click(
+                sink,
+                None,
+                TargetBox {
+                    x: f64::from(*x),
+                    y: f64::from(*y),
+                    ..dummy
+                },
+                end,
+            )?;
+            Ok(report_data(json!({"clicked":true,"x":x,"y":y}), report))
+        }
+        ClickSelector {
+            selector, frames, ..
+        }
+        | Hover {
+            selector, frames, ..
+        } => {
+            let click = matches!(request, ClickSelector { .. });
+            let report = if !frames.is_empty() {
+                h.frame_pointer(sink, selector, dummy, end, click)?
+            } else if click {
+                h.click(sink, Some(selector), dummy, end)?
+            } else {
+                h.hover(sink, selector, dummy, end)?
+            };
+            let (x, y) = h.position();
+            let mut data = json!({"selector":selector,"x":x,"y":y});
+            data[if click { "clicked" } else { "hovered" }] = json!(true);
+            Ok(report_data(data, report))
+        }
+        Fill {
+            selector,
+            value,
+            frames,
+            ..
+        } => {
+            let (tag, report) = h.fill(sink, selector, value, end, !frames.is_empty())?;
+            Ok(report_data(
+                json!({"filled":true,"selector":selector,"tag":tag,"value":value}),
+                report,
+            ))
+        }
+        Type { text, .. } => Ok(report_data(
+            json!({"typed":text}),
+            h.type_text(sink, text, end)?,
+        )),
+        Press { key, .. } => Ok(report_data(
+            json!({"pressed":key}),
+            h.press(sink, key, end)?,
+        )),
+        Scroll { selector, .. } => {
+            let goal = selector
+                .as_ref()
+                .map_or(ScrollGoal::Bottom, |s| ScrollGoal::IntoView {
+                    selector: s.clone(),
+                });
+            let report = h.scroll(sink, &goal, end)?;
+            let data=checked(sink.evaluate("({scrollX:window.scrollX,scrollY:window.scrollY,scrollHeight:document.documentElement.scrollHeight})",end.saturating_duration_since(Instant::now()))?)?;
+            Ok(report_data(data, report))
+        }
+        _ => unreachable!(),
+    }
+}

@@ -1868,3 +1868,36 @@ fn browser_cli_launch_profile_dir_is_listed_and_survives_stop() {
         "profile must survive stop"
     );
 }
+
+#[test]
+fn launch_help_lists_humanize_flags() {
+    let out = Command::new(bin())
+        .args(["launch", "--help"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--no-humanize"), "{text}");
+    assert!(text.contains("--humanize-profile"), "{text}");
+    assert!(!Command::new(bin())
+        .args(["launch", "--no-humanize", "--humanize-profile", "x"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[cfg(not(feature = "humanize"))]
+#[test]
+fn humanize_profile_without_feature_is_invalid_argument() {
+    let mut options = camoufox::cli::instance::LaunchOptions::default();
+    options.humanize = camoufox::cli::instance::HumanizeChoice::Profile("missing.json".into());
+    let error = camoufox::cli::instance::InstanceManager::new()
+        .launch_with(&options)
+        .unwrap_err();
+    let v = serde_json::to_value(DaemonResponse::err(error)).unwrap();
+    assert_eq!(v["kind"], "invalid_argument");
+    assert_eq!(
+        v["error"],
+        "this camoufox binary was built without the humanize feature"
+    );
+}

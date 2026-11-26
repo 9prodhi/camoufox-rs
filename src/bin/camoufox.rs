@@ -70,6 +70,8 @@ fn main() {
         }
 
         Command::Launch {
+            no_humanize,
+            humanize_profile,
             headed,
             executable,
             downloads_dir,
@@ -79,6 +81,8 @@ fn main() {
         } => {
             let persistent = profile_dir.is_some();
             let request = DaemonRequest::Launch {
+                no_humanize,
+                humanize_profile,
                 headless: Some(!headed),
                 executable,
                 downloads_dir,

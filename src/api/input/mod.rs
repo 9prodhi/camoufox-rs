@@ -20,3 +20,8 @@ pub mod rng;
 pub mod sigmadrift;
 #[cfg(feature = "humanize")]
 pub mod wheel;
+
+#[cfg(feature = "humanize")]
+mod humanizer;
+#[cfg(feature = "humanize")]
+pub use humanizer::{ActionReport, HumanizeError, Humanizer, Interruption, OFFICIAL_WARNING};

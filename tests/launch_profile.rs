@@ -49,6 +49,8 @@ fn launch_response_confirms_canonical_persistent_profile_only() {
         let response = send_request(
             &socket,
             &DaemonRequest::Launch {
+                no_humanize: false,
+                humanize_profile: None,
                 headless: Some(true),
                 executable: None,
                 downloads_dir: None,

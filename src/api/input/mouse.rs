@@ -7,9 +7,13 @@ use super::pacing::{
 use super::profile::HumanProfile;
 use super::rng::SeededRng;
 use super::sigmadrift::{generate, Point, COORD_LIMIT, MIN_TARGET_WIDTH};
+use super::Interruption;
 use crate::api::main_frame::MouseEventParams;
 use crate::protocol::errors::ProtocolError;
-use std::{num::NonZeroU64, time::Instant};
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TargetBox {
@@ -35,6 +39,7 @@ pub struct MoveOutcome {
 #[derive(Debug)]
 pub enum MouseError {
     Stopped {
+        kind: Interruption,
         reason: String,
         progress: f64,
         last: Option<(i32, i32)>,
@@ -60,7 +65,13 @@ pub fn aim_point(target: &TargetBox, rng_seed: u64) -> (f64, f64) {
         if first <= last {
             first + (draw * (last - first + 1.0)).floor()
         } else {
-            lo + (size - 2.0 * margin) * draw
+            let first = origin.ceil();
+            let last = (origin + size).ceil() - 1.0;
+            if first <= last {
+                (origin + size / 2.0).round().clamp(first, last)
+            } else {
+                lo + (size - 2.0 * margin) * draw
+            }
         }
     };
     (axis(target.x, target.w), axis(target.y, target.h))
@@ -159,17 +170,16 @@ fn correct_endpoint(path: &mut [Point], aim: (f64, f64)) {
 }
 
 fn stopped(stop: Stop, count: usize) -> (MouseError, Progress) {
-    let (reason, progress) = match stop {
+    let (kind, progress) = match stop {
         Stop::Dialog(error, progress) | Stop::Error(error, progress) => {
-            (error.to_string(), progress)
+            (Interruption::Protocol(Box::new(error)), progress)
         }
-        Stop::Deadline(progress) => (
-            "timeout: humanized mouse deadline exceeded".into(),
-            progress,
-        ),
+        Stop::Deadline(progress) => (Interruption::Deadline, progress),
     };
+    let reason = kind.to_string();
     (
         MouseError::Stopped {
+            kind,
             reason,
             progress: if count == 0 {
                 0.0
@@ -302,9 +312,33 @@ pub(crate) fn press_release_with_clock<S: InputSink, C: Clock>(
             .as_secs_f64()
             * 1000.0,
     );
-    run_paced(sink, clock, &events, deadline)
-        .map(|_| ())
-        .map_err(|stop| stopped(stop, events.len()).0)
+    match run_paced(sink, clock, &events, deadline) {
+        Ok(_) => Ok(()),
+        Err(stop) => {
+            let (error, progress) = stopped(stop, events.len());
+            // An acknowledged down may leave the button held. As with Shift,
+            // safe cleanup can overrun the action deadline by at most 250 ms.
+            if progress.sent == 1
+                && matches!(&error, MouseError::Stopped { kind, .. } if kind.safe_cleanup())
+            {
+                if let Timed::Mouse(up) = &events[1].ev {
+                    let budget = deadline
+                        .saturating_duration_since(clock.now())
+                        .max(Duration::from_millis(250));
+                    let _ = sink.cleanup_mouse(up.clone(), budget);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Invoke the hit test in the isolated world with a JSON-encoded selector.
+pub fn hit_test_expr(selector: &str, x: i32, y: i32) -> String {
+    format!(
+        "({HIT_TEST_JS})({}, {x}, {y})",
+        serde_json::to_string(selector).expect("string JSON")
+    )
 }
 
 /// JavaScript function `(selector, x, y) => boolean`; serialize selector as JSON.
@@ -460,6 +494,39 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn acknowledged_down_is_released_after_timeout() {
+        let clock = FakeClock::new();
+        let mut sink = FakeSink::new(&clock);
+        sink.fail_at = Some((1, ProtocolErrorKind::Timeout));
+        let error = press_release_with_clock(
+            &sink,
+            &clock,
+            (10, 20),
+            &HumanProfile::default(),
+            clock.now() + Duration::from_secs(1),
+            42,
+        )
+        .unwrap_err();
+        assert!(matches!(error, MouseError::Stopped { .. }));
+        let attempts = sink.attempts.borrow();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[2].2.r#type, "mouseup");
+    }
+
+    #[test]
+    fn narrow_fractional_box_uses_its_only_integer() {
+        let b = TargetBox {
+            x: 10.1,
+            y: 10.1,
+            w: 1.0,
+            h: 1.0,
+        };
+        for seed in 0..100 {
+            assert_eq!(aim_point(&b, seed), (11.0, 11.0));
+        }
+    }
+
     #[test]
     fn endpoint_residual_ramps_over_tail() {
         let mut path: Vec<_> = (0..30)
@@ -929,6 +996,7 @@ mod tests {
             reason,
             progress,
             last,
+            ..
         } = error
         else {
             panic!("expected stopped: {error:?}")

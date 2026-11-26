@@ -1,6 +1,7 @@
 #![cfg(all(feature = "humanize", feature = "cli"))]
 
-use camoufox::api::input::mouse::{move_to, press_release, PointerState, TargetBox, HIT_TEST_JS};
+use camoufox::api::input::mouse::{hit_test_expr, move_to, press_release, PointerState, TargetBox};
+use camoufox::api::input::pacing::InputSink;
 use camoufox::api::input::profile::HumanProfile;
 use camoufox::api::{Browser, BrowserOptions, ContextOptions};
 use camoufox::config::LaunchConfig;
@@ -116,13 +117,13 @@ fn hit_test_true_for_descendant() {
     };
     assert_eq!(evaluate("document.elementFromPoint(110,110).id"), "child");
     let hit = |selector: &str, x: i32, y: i32| {
-        evaluate(&format!(
-            "({})({}, {}, {})",
-            HIT_TEST_JS,
-            serde_json::to_string(selector).unwrap(),
-            x,
-            y
-        ))
+        let raw = InputSink::evaluate(
+            &frame,
+            &hit_test_expr(selector, x, y),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        raw.pointer("/result/value").unwrap().clone()
     };
     assert_eq!(hit("#target", 110, 110), true);
     assert_eq!(hit("#child", 110, 110), true);

@@ -114,6 +114,8 @@ pub struct Browser {
     user_agent: Option<String>,
     /// Browser version string from `Browser.getInfo` (e.g., `"Firefox/128.0"`).
     version: Option<String>,
+    /// Optional pointer cadence reported by `Browser.getInfo`, in milliseconds.
+    move_interval_ms: Option<f64>,
 }
 
 impl Browser {
@@ -172,6 +174,8 @@ impl Browser {
             .and_then(|v| v.as_str())
             .map(|s| s.to_owned());
 
+        let move_interval_ms = info.get("moveIntervalMs").and_then(|v| v.as_f64());
+
         // Step 3: Optional browser-level proxy.
         if let Some(ref proxy) = options.proxy {
             session.send("Browser.setBrowserProxy", proxy.to_json())?;
@@ -211,6 +215,7 @@ impl Browser {
             connection,
             user_agent,
             version,
+            move_interval_ms,
         })
     }
 
@@ -226,6 +231,13 @@ impl Browser {
     /// Populated during [`connect`](Browser::connect) from `Browser.getInfo`.
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
+    }
+
+    /// Returns the optional numeric `moveIntervalMs` from `Browser.getInfo`.
+    ///
+    /// Official v159 omits this field; humanized input defaults to 8 ms.
+    pub fn move_interval_ms(&self) -> Option<f64> {
+        self.move_interval_ms
     }
 
     /// Returns a reference to the shared connection.

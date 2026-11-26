@@ -19,6 +19,8 @@ version = "0.0.0"
 dependencies = [
  "camoufox",
  "ephyra",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

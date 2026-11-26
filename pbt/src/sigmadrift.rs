@@ -3,6 +3,8 @@
 use std::{ffi::c_int, num::NonZeroU64, ptr, slice};
 
 pub const COORD_LIMIT: f64 = 1e6;
+/// Maximum absolute coordinate of an emitted trajectory sample, in CSS pixels.
+pub const SAMPLE_LIMIT: f64 = 4.0 * COORD_LIMIT;
 pub const MIN_TARGET_WIDTH: f64 = 0.5;
 
 /// A trajectory sample, with coordinates in CSS pixels and time in milliseconds.
@@ -221,6 +223,7 @@ impl Drop for FfiBuffer {
 }
 
 /// Generate a SigmaDrift trajectory with caller-controlled randomness.
+/// Exact samples and replays require the same C++ standard library and compiler settings (here libstdc++ / g++ 13.3, ISO C++20, -ffp-contract=off).
 pub fn generate(
     start: (f64, f64),
     end: (f64, f64),
@@ -244,10 +247,23 @@ pub fn generate(
             &mut buffer.0,
         )
     };
-    buffer.copy(len)
+    let path = buffer.copy(len)?;
+    if path.iter().any(|p| {
+        !p.x.is_finite()
+            || !p.y.is_finite()
+            || !p.t.is_finite()
+            || p.x.abs() > SAMPLE_LIMIT
+            || p.y.abs() > SAMPLE_LIMIT
+    }) {
+        return Err(SdError::InvalidInput(
+            "config produced non-finite or out-of-range samples",
+        ));
+    }
+    Ok(path)
 }
 
 /// Generate WindMouse using gravity 9, wind 3, max step 15, and target area 8.
+/// Exact samples and replays require the same C++ standard library and compiler settings (here libstdc++ / g++ 13.3, ISO C++20, -ffp-contract=off).
 pub fn windmouse(
     start: (f64, f64),
     end: (f64, f64),
@@ -259,7 +275,19 @@ pub fn windmouse(
     // SAFETY: Coordinates are validated, the seed is nonzero, and the output
     // pointer is live. The shim catches exceptions and returns an owned buffer.
     let len = unsafe { sd_windmouse(start.0, start.1, end.0, end.1, seed.get(), &mut buffer.0) };
-    buffer.copy(len)
+    let path = buffer.copy(len)?;
+    if path.iter().any(|p| {
+        !p.x.is_finite()
+            || !p.y.is_finite()
+            || !p.t.is_finite()
+            || p.x.abs() > SAMPLE_LIMIT
+            || p.y.abs() > SAMPLE_LIMIT
+    }) {
+        return Err(SdError::InvalidInput(
+            "config produced non-finite or out-of-range samples",
+        ));
+    }
+    Ok(path)
 }
 
 /// Compute reference metrics. Paths shorter than two points yield zero metrics.

@@ -2,7 +2,9 @@
 
 Date: **2026-11-26**. Environment: SigmaDrift **cfb2bc3**, ephyra **3983b2e**, rustc **1.90.0**, g++ **13.3.0**, **aarch64** (`uname -m`).
 
-Three confirmed findings are recorded below: a reference-metrics/configuration inconsistency, an upstream timing-accuracy claim mismatch, and an integration click that does not verify target containment. The three discovering properties and three plain minimal reproducers are ignored so the default suite remains green; they assert the desired behavior, not the current defect. Remembered failures in `.ephyra/regressions/` remain available for replay. Investigation results are carried forward here, not newly re-triaged.
+Exact numbers, committed `.ephyra/regressions/`, and `EPHYRA_REPLAY` lines reproduce only with the same C++ standard library and compiler settings: here **libstdc++ / g++ 13.3, ISO C++20** (`-std=c++20`, `-ffp-contract=off`). SigmaDrift uses `std::uniform_real_distribution`, `std::normal_distribution`, and `std::gamma_distribution`, whose sampled outputs are implementation-defined; floating-point contraction also affects results. Clang defaults to `-ffp-contract=on` and emits FMA on aarch64. On libc++/clang a reproducer may pass without any fix, so a pass on a different toolchain is not evidence of a fix.
+
+Three confirmed findings are recorded below: a reference-metrics/configuration inconsistency, an upstream timing-accuracy claim mismatch, and a bridge click that does not verify target containment. The three discovering properties and three plain minimal reproducers are ignored so the default suite remains green; they assert the desired behavior, not the current defect. Remembered failures in `.ephyra/regressions/` remain available for replay. Investigation results are carried forward here, not newly re-triaged.
 
 All commands below run from `pbt/`. Ignored tests require `--ignored` explicitly. Header references mean `pbt/vendor/sigmadrift/motor_synergy.h`; upstream README references mean the cfb2bc3 README (local source: `/home/om/.cache/ephyra-sigmadrift/SigmaDrift/README.md`).
 
@@ -33,20 +35,22 @@ cargo test --offline --test findings f1_reference_fitts_prediction_honors_config
 - **Expected:** median emitted movement time in **[750, 850] ms**; the README's SigmaDrift example is **827 ms**.
 - **Actual:** the minimal reproducer's median is **921.0607121174471 ms** (investigation table rounded to 921.06). The investigation's other 101-seed medians are path efficiency **0.9856** and sub-movements **3**, both in their stated ranges. In its 40,000-run study, movement-time median was **928.85 ms**, mean **931.65 ms**, and only **13.03%** were in [750,850]; 827 ms was at about the **7.3rd percentile**. Those larger-study numbers are prior investigation results, not a new gate or a new distribution run.
 
-**Source evidence:** upstream README:22 says `Same distance (~630px), same target width (20px):`; README:26 gives `| Movement Time | 827 ms | 499 ms | ~750-850 ms |`. Header:179 sets `double total_t = mt * 1.15;`, and header:245 measures `m.movement_time = path.back().t - path.front().t;`. Header:183-186 samples to the extended window and can retain the first point beyond it. The Fitts planned duration is about 803.4 ms; multiplying by 1.15 gives about 923.9 ms before the final sampling step, explaining the observed offset.
+**Source evidence:** upstream README:22 says `Same distance (~630px), same target width (20px):`; README:26 gives `| Movement Time | 827 ms | 499 ms | ~750-850 ms |`. Header:179 sets `double total_t = mt * 1.15;`, and header:245 measures `m.movement_time = path.back().t - path.front().t;`. Header:183-186 samples to the extended window and can retain the first point beyond it. The Fitts planned duration is about 803.4 ms; multiplying by 1.15 gives about 923.9 ms before the final sampling step, consistent with the observed offset.
 
 ```sh
 EPHYRA_REPLAY=10035602142633335216:0 cargo test --offline --test tier1_sigmadrift sd_matches_published_ranges -- --ignored --test-threads=1
 cargo test --offline --test findings f2_median_movement_time_matches_published_range -- --ignored --exact
 ```
 
-**Impact:** a consumer sees roughly 929 ms rather than the advertised 827 ms for this geometry, about 100 ms (+12%) slower. This is a pacing/accuracy mismatch, not a crash. The extra sampling window appears intentional to accommodate corrective sub-movements.
+**Impact:** a consumer sees roughly 929 ms rather than the advertised 827 ms for this geometry, about 100 ms (+12%) slower. This is a pacing/accuracy mismatch, not a crash. The extra sampling window is consistent with accommodating corrective sub-movements.
 
-**Verdict:** real upstream documentation/accuracy defect under the emitted-span definition. **Caveat:** the README does not define “Movement Time”, nor specify a seed, sample count, or statistic. If it means planned `mt`, the median is about 803 ms and the band holds. If it means emitted sample span, as the library's own metrics and the consumer do, it does not. Upstream can clarify/correct the claim or change the sampling window; this task does neither.
+**Verdict:** the README's published movement time is not representative of the generator's distribution at that condition (median ~929 ms; only ~13% of runs in the cited human band). The 827 ms example sits at the 7.3rd percentile and is plausible as a single showcase run.
+
+**Caveat:** the README does not define “Movement Time”, nor specify a seed, sample count, or statistic. If it means planned `mt`, the median is about 803 ms and the band holds. If it means emitted sample span, as the library's own metrics and the consumer do, it does not. Upstream can clarify/correct the claim or change the sampling window; this task does neither.
 
 ## F-3 — Bridge clicks an unchecked endpoint outside the target
 
-- **Owner:** camoufox-rs integration, not SigmaDrift.
+- **Owner:** the `pbt::dispatch` bridge (`click_events`), not the camoufox-rs library or SigmaDrift; camoufox-rs has no trajectory click today. Target containment is a requirement for any future integration.
 - **Property:** `click_lands_inside_target`.
 - **Minimal input:** `MoveTask { start: (1148.25, 541.0), target: TargetRect { x: 124.5, y: 537.25, w: 5.25, h: 7.25 }, seed: 870420123069658170 }`. Aim at center **(127.125, 540.875)** using target width **5.25** and otherwise default configuration.
 - **Expected:** final mousedown pixel inside the half-open target, x in **[124.5,129.75)** and y in **[537.25,544.5)** (and mouseup at the same valid pixel).
@@ -61,8 +65,14 @@ cargo test --offline --test findings f3_final_mousedown_lands_inside_target -- -
 
 **Impact:** the prior investigation's 20,000 tasks per class missed **1511/20000 (7.55%)** tiny (4-12 px) targets, **1/20000 (0.01%)** normal targets, and **0/20000** large targets; pooled width 4-6 px missed **997/8525 (11.70%)**. There were no misses at widths 20 px or above in that sample, not a universal guarantee. Small controls may receive no click or a neighboring element may receive it, with no failure signal. The exact split between residual stroke error and noise for this seed was not measured.
 
-**Verdict:** real integration defect: the bridge mirrors a click pipeline that does not enforce “the intended target receives the action.” **Caveat:** SigmaDrift deliberately models human endpoint error; that is not an upstream bug, nor is this measurement proof of human-error calibration. Automation needs a target-aware final correction/check before pressing, ideally corrective movement rather than a discontinuous snap. No such fix is in scope here.
+**Final-review probe:** over **20,000 Tiny tasks**, the pixel miss rate was **7.76%**, versus a geometric miss rate (unfloored endpoint outside the rectangle) of **7.22%**. In **267** cases the endpoint was geometrically inside but `floor()` against a fractional edge clicked outside; in **159** cases the reverse occurred. Integer quantization in the bridge is itself responsible for part of the misses. These are the final-review probe's numbers, separate from the prior investigation above.
+
+**Verdict:** real defect in `pbt::dispatch::click_events`: the bridge does not enforce “the intended target receives the action.” **Caveat:** SigmaDrift deliberately models human endpoint error; that is not an upstream bug, nor is this measurement proof of human-error calibration. Automation needs a target-aware final correction/check before pressing, ideally corrective movement rather than a discontinuous snap. No such fix is in scope here.
 
 ## Triaged as test bugs
 
-`sd_sample_intervals_within_clamp` once observed **25.000000000000114 ms** from subtraction of accumulated floating-point timestamps. This was a test precision bug, not a fourth finding. The already-landed `1e-9 ms` tolerance addresses it; the property remains enabled and unchanged by Task 6.
+`sd_sample_intervals_within_clamp` once observed **25.000000000000114 ms** from subtraction of accumulated floating-point timestamps. This was a test precision bug, not a fourth finding. The already-landed `1e-9 ms` tolerance addresses it; the property remains enabled. Its tested input set and assertions are unchanged; ruling R12 moved the distance >= 1 precondition from an in-body `assume!` into the generator filter so shrink candidates respect it.
+
+## Limitations
+
+The Rust kinematics oracle reimplements SigmaDrift's own metric definitions, so `rust_kinematics_agree_with_reference` validates FFI marshalling and layout, not the metric semantics; a definitional issue shared by both would be invisible, and F-2's medians rely on those definitions.

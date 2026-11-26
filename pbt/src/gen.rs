@@ -208,6 +208,7 @@ fn shrink_move_task(
         }
         ControlFlow::Continue(())
     };
+    // Offer per-axis candidates replacing one start coordinate with the integer nearest the target center.
     offer(MoveTask {
         start: (center.0.round(), t.start.1),
         ..*t

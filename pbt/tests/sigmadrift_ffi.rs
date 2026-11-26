@@ -354,6 +354,42 @@ fn reference_metrics_validates_inputs() {
 }
 
 #[test]
+fn generate_rejects_poisoned_output() {
+    let defaults = SdConfig::default();
+    assert!(generate((0.0, 0.0), (500.0, 300.0), &defaults, nz(1)).is_ok());
+    let rejected = [
+        SdConfig {
+            ou_theta: 1e6,
+            ..defaults
+        },
+        SdConfig {
+            ou_sigma: 1e308,
+            ..defaults
+        },
+        SdConfig {
+            sdn_k: 1e308,
+            ..defaults
+        },
+        SdConfig {
+            ou_theta: -1e3,
+            ..defaults
+        },
+        SdConfig {
+            curvature_scale: 1e305,
+            ..defaults
+        },
+    ]
+    .map(|cfg| {
+        assert_eq!(cfg.validate(), Ok(()));
+        matches!(
+            generate((0.0, 0.0), (500.0, 300.0), &cfg, nz(1)),
+            Err(SdError::InvalidInput(_))
+        )
+    });
+    assert_eq!(rejected, [true; 5]);
+}
+
+#[test]
 fn validate_rejects_values_that_hang_or_poison_sigmadrift() {
     let defaults = SdConfig::default();
     for cfg in [

@@ -1,0 +1,28 @@
+[package]
+name = "camoufox-pbt"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+description = "Property-based tests for camoufox-rs behavioral parity (ephyra + SigmaDrift)"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+camoufox = { path = ".." }
+ephyra = { path = "../../ephyra/crates/ephyra" }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[profile.test]
+debug-assertions = true
+overflow-checks = true

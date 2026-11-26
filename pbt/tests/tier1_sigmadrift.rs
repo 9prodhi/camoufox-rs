@@ -36,14 +36,18 @@ fn sd_path_well_formed(t: MoveTask) {
 }
 
 /// Source: SigmaDrift header line 184, `clamp(..., 2.0, 25.0)`.
+/// Allow 1e-9 ms tolerance when subtracting accumulated timestamps.
 #[ephyra::test(gen = move_task(), tests = 10_000)]
 fn sd_sample_intervals_within_clamp(t: MoveTask) -> ephyra::TestResult {
+    // Absorbs floating-point error from subtracting accumulated timestamps.
+    const INTERVAL_TOLERANCE: f64 = 1e-9;
     classify_task(&t);
     ephyra::assume!(t.distance() >= 1.0);
     let path = generate(t.start, t.target.center(), &cfg_for(&t), t.seed).unwrap();
     for pair in path.windows(2) {
         let dt = pair[1].t - pair[0].t;
-        assert!((2.0..=25.0).contains(&dt), "sample interval: {dt}");
+        assert!(dt >= 2.0 - INTERVAL_TOLERANCE, "sample interval: {dt}");
+        assert!(dt <= 25.0 + INTERVAL_TOLERANCE, "sample interval: {dt}");
     }
     ephyra::TestResult::Pass
 }

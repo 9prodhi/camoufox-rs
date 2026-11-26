@@ -93,7 +93,10 @@ impl From<ProtocolError> for HumanizeError {
 }
 impl HumanizeError {
     fn interrupted(kind: Interruption, mut progress: Value) -> Self {
-        let reason = kind.to_string();
+        let reason = match &kind {
+            Interruption::Protocol(error) => error.message.clone(),
+            Interruption::Deadline => kind.to_string(),
+        };
         match kind {
             Interruption::Protocol(mut error) if error.kind == ProtocolErrorKind::DialogOpened => {
                 let dialog = error
@@ -108,11 +111,10 @@ impl HumanizeError {
                     Interruption::Deadline => "timeout",
                     Interruption::Protocol(e) => match e.kind {
                         ProtocolErrorKind::Timeout => "timeout",
+                        ProtocolErrorKind::Closed | ProtocolErrorKind::Crashed => "page_closed",
                         ProtocolErrorKind::FrameDetached
-                        | ProtocolErrorKind::Closed
-                        | ProtocolErrorKind::Crashed
                         | ProtocolErrorKind::NavigationBecameDownload => "navigation",
-                        _ => "protocol",
+                        _ => "other",
                     },
                 });
                 Self::Stopped { reason, progress }
@@ -143,6 +145,8 @@ pub struct Humanizer {
     verified: bool,
     seed: u64,
     document: Option<Value>,
+    first_action: bool,
+    warning_pending: bool,
 }
 impl Humanizer {
     pub fn new(profile: HumanProfile, interval: MoveInterval, seed: u64) -> Self {
@@ -157,6 +161,8 @@ impl Humanizer {
             verified: false,
             seed,
             document: None,
+            first_action: true,
+            warning_pending: false,
         }
     }
     pub fn position(&self) -> (i32, i32) {
@@ -174,6 +180,8 @@ impl Humanizer {
         self.profile.validate().map_err(|e| {
             HumanizeError::Protocol(ProtocolError::response_msg("humanize", e.to_string()))
         })?;
+        self.warning_pending = self.first_action && self.interval.ms == 8.0;
+        self.first_action = false;
         let token = format!("{:016x}", self.next_seed());
         let expr = format!(
             "(() => {{
@@ -182,11 +190,13 @@ impl Humanizer {
                 if (!state) {{
                     state = {{ token: {}, unloading: false }};
                     window[key] = state;
-                    const unloading = () => {{ state.unloading = true; }};
+                    const unloading = event => {{ if (event.isTrusted) state.unloading = true; }};
                     window.addEventListener('beforeunload', unloading, true);
                     window.addEventListener('pagehide', unloading, true);
+                    window.addEventListener('pageshow', event => {{ if (event.isTrusted) state.unloading = false; }}, true);
                 }}
-                return state.unloading ? null : state.token;
+                state.unloading = false;
+                return state.token;
             }})()",
             json!(token)
         );
@@ -205,9 +215,9 @@ impl Humanizer {
         }
         Ok(GuardedSink { sink, document })
     }
-    fn report(&self) -> ActionReport {
+    fn report(&mut self) -> ActionReport {
         let mut report = ActionReport::default();
-        if self.interval.ms == 8. {
+        if std::mem::take(&mut self.warning_pending) {
             report.warnings.push(OFFICIAL_WARNING.into());
         }
         report

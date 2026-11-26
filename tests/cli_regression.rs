@@ -1235,6 +1235,22 @@ fn browser_integration_full_session() {
     assert!(launch_json["data"]["version"].is_string());
     assert!(launch_json["data"]["pid"].is_number());
     assert!(launch_json.get("error").is_none());
+    let data = &launch_json["data"];
+    let expected =
+        json!({"instance_id":data["instance_id"],"version":data["version"],"pid":data["pid"]});
+    #[cfg(feature = "humanize")]
+    let expected = {
+        let mut expected = expected;
+        let on = std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref() != Some("0");
+        expected["humanize"] = json!(if on { "on" } else { "off" });
+        expected["move_interval_ms"] = json!(8.0);
+        if on {
+            expected["warnings"] =
+                json!(["running at 125 Hz (official Camoufox move interval 8 ms)"]);
+        }
+        expected
+    };
+    assert_eq!(data, &expected, "launch JSON golden");
 
     // Stop second instance and assert its temporary profile directory is cleaned up.
     let second_id = launch_json["data"]["instance_id"]

@@ -324,6 +324,7 @@ pub enum HumanizeChoice {
     Profile(PathBuf),
 }
 impl HumanizeChoice {
+    #[cfg(any(feature = "humanize", test))]
     fn enabled(&self, env: Option<&str>) -> bool {
         match self {
             Self::Off => false,
@@ -476,7 +477,9 @@ fn prepare_profile_dir_impl(
 
 /// Browser launch details used to construct the daemon success response.
 pub(crate) struct LaunchedInstance {
+    #[cfg(feature = "humanize")]
     pub humanize: bool,
+    #[cfg(feature = "humanize")]
     pub move_interval_ms: f64,
     /// Allocated instance identifier.
     pub instance_id: String,
@@ -2087,6 +2090,7 @@ impl InstanceManager {
         }
         #[cfg(feature = "humanize")]
         let human_profile = options.humanize.profile()?;
+        #[cfg(feature = "humanize")]
         let humanize = options
             .humanize
             .enabled(std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref());
@@ -2176,6 +2180,7 @@ impl InstanceManager {
         .map_err(|e| format!("bootstrap failed: {}", e.message))?;
 
         let version = browser.version().map(|s| s.to_owned());
+        #[cfg(feature = "humanize")]
         let move_interval_ms = browser
             .move_interval_ms()
             .filter(|ms| ms.is_finite() && *ms > 0.0)
@@ -2245,7 +2250,9 @@ impl InstanceManager {
         );
 
         Ok(LaunchedInstance {
+            #[cfg(feature = "humanize")]
             humanize,
+            #[cfg(feature = "humanize")]
             move_interval_ms,
             instance_id,
             version,

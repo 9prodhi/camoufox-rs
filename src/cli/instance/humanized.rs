@@ -4,6 +4,7 @@ use crate::api::input::{
     interval, mouse::TargetBox, pacing::InputSink, wheel::ScrollGoal, ActionReport, HumanizeError,
     Humanizer,
 };
+use crate::cli::error_kind::ErrorKind;
 use crate::cli::ipc::{DaemonRequest, DaemonResponse};
 use serde_json::Value;
 use std::time::Instant;
@@ -157,27 +158,43 @@ fn report_data(mut data: Value, report: ActionReport) -> Value {
     }
     data
 }
+fn humanize_error_kind(error: &HumanizeError) -> ErrorKind {
+    match error {
+        HumanizeError::Timeout => ErrorKind::Timeout,
+        HumanizeError::Covered(_) => ErrorKind::SelectorNotFound,
+        HumanizeError::Dialog(_) => ErrorKind::DialogOpen,
+        HumanizeError::Protocol(error) => match error.kind {
+            ProtocolErrorKind::Closed | ProtocolErrorKind::Crashed => ErrorKind::PageClosed,
+            ProtocolErrorKind::Timeout => ErrorKind::Timeout,
+            ProtocolErrorKind::DialogOpened => ErrorKind::DialogOpen,
+            ProtocolErrorKind::FrameDetached | ProtocolErrorKind::NavigationBecameDownload => {
+                ErrorKind::Navigation
+            }
+            _ => ErrorKind::classify(&error.message),
+        },
+        HumanizeError::Stopped { reason, progress } => progress
+            .get("kind")
+            .and_then(|value| serde_json::from_value::<ErrorKind>(value.clone()).ok())
+            .filter(|kind| *kind != ErrorKind::Other)
+            .unwrap_or_else(|| ErrorKind::classify(reason)),
+    }
+}
 fn failure(error: HumanizeError, request: &DaemonRequest) -> DaemonResponse {
-    let (kind, reason, progress) = match error {
+    let kind = humanize_error_kind(&error);
+    let (reason, progress) = match error {
         HumanizeError::Timeout => (
-            "timeout".to_owned(),
             "timeout: humanized input deadline exceeded".to_owned(),
             json!({}),
         ),
-        HumanizeError::Covered(reason) => ("selector_not_found".to_owned(), reason, json!({})),
+        HumanizeError::Covered(reason) => (reason, json!({})),
         HumanizeError::Stopped {
             reason,
             mut progress,
         } => {
-            let kind = progress
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("other")
-                .to_owned();
             progress.as_object_mut().unwrap().remove("kind");
-            (kind, reason, progress)
+            (reason, progress)
         }
-        HumanizeError::Protocol(e) => return DaemonResponse::err(e.message),
+        HumanizeError::Protocol(e) => (e.message, json!({})),
         HumanizeError::Dialog(e) => {
             let metadata = e
                 .data
@@ -220,7 +237,7 @@ fn failure(error: HumanizeError, request: &DaemonRequest) -> DaemonResponse {
         }
     };
     let mut response = DaemonResponse::err(reason);
-    response.kind = Some(kind);
+    response.kind = Some(kind.as_str().to_owned());
     if progress.as_object().is_some_and(|o| !o.is_empty()) {
         response.data = Some(progress);
     }
@@ -443,5 +460,124 @@ fn run(
             Ok(report_data(data, report))
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::input::{mouse::MouseError, Interruption};
+    use crate::cli::error_kind::ErrorKind;
+
+    #[test]
+    fn every_humanize_error_uses_error_kind_vocabulary() {
+        let stopped = |kind, message: &str| {
+            HumanizeError::from(MouseError::Stopped {
+                kind: Interruption::Protocol(Box::new(ProtocolError::new(kind, None, message))),
+                reason: message.into(),
+                progress: 0.25,
+                last: Some((10, 20)),
+            })
+        };
+        let cases = vec![
+            (
+                stopped(ProtocolErrorKind::Response, "selector not found: #missing"),
+                Some(ErrorKind::SelectorNotFound),
+            ),
+            (
+                stopped(ProtocolErrorKind::Closed, "closed fixture"),
+                Some(ErrorKind::PageClosed),
+            ),
+            (
+                stopped(ProtocolErrorKind::Crashed, "crashed fixture"),
+                Some(ErrorKind::PageClosed),
+            ),
+            (
+                stopped(
+                    ProtocolErrorKind::FrameDetached,
+                    "navigation interrupted humanized input",
+                ),
+                Some(ErrorKind::Navigation),
+            ),
+            (
+                stopped(ProtocolErrorKind::Timeout, "budget exhausted"),
+                Some(ErrorKind::Timeout),
+            ),
+            (
+                stopped(ProtocolErrorKind::Transport, "transport interrupted"),
+                Some(ErrorKind::Other),
+            ),
+            (
+                HumanizeError::Stopped {
+                    reason: "unrecognized interruption".into(),
+                    progress: json!({"kind":"protocol","typed":1}),
+                },
+                Some(ErrorKind::Other),
+            ),
+            (
+                HumanizeError::Protocol(ProtocolError::new(
+                    ProtocolErrorKind::Response,
+                    None,
+                    "invalid argument: bad input",
+                )),
+                Some(ErrorKind::InvalidArgument),
+            ),
+            (
+                HumanizeError::Protocol(ProtocolError::new(
+                    ProtocolErrorKind::Closed,
+                    None,
+                    "closed fixture",
+                )),
+                Some(ErrorKind::PageClosed),
+            ),
+            (
+                HumanizeError::Protocol(ProtocolError::new(
+                    ProtocolErrorKind::Crashed,
+                    None,
+                    "crashed fixture",
+                )),
+                Some(ErrorKind::PageClosed),
+            ),
+            (
+                HumanizeError::Covered("target moved or is covered: #b".into()),
+                Some(ErrorKind::SelectorNotFound),
+            ),
+            (HumanizeError::Timeout, Some(ErrorKind::Timeout)),
+            (
+                HumanizeError::Dialog(ProtocolError::new(
+                    ProtocolErrorKind::DialogOpened,
+                    None,
+                    "dialog",
+                )),
+                None,
+            ),
+        ];
+        let request = DaemonRequest::Press {
+            instance_id: "i".into(),
+            page_id: "p1".into(),
+            key: "Enter".into(),
+            frames: vec![],
+            timeout_secs: 30,
+        };
+        for (error, expected) in cases {
+            let label = format!("{error:?}");
+            let kind = humanize_error_kind(&error);
+            assert_eq!(kind, expected.unwrap_or(ErrorKind::DialogOpen), "{label}");
+            let response = failure(error, &request);
+            assert_eq!(
+                response.kind.as_deref(),
+                expected.map(ErrorKind::as_str),
+                "{label}: {response:?}"
+            );
+            if let Some(kind) = response.kind {
+                let _: ErrorKind =
+                    serde_json::from_value(json!(kind)).expect("stable ErrorKind value");
+            } else {
+                assert!(
+                    response.ok,
+                    "dialogs retain the success-with-dialog outcome"
+                );
+            }
+        }
     }
 }

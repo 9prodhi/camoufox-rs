@@ -18,6 +18,9 @@ struct Harness {
 }
 impl Harness {
     fn new(off: bool) -> Self {
+        Self::with_dialogs(off, "manual")
+    }
+    fn with_dialogs(off: bool, dialogs: &str) -> Self {
         let runtime = tempfile::tempdir().unwrap();
         let daemon = Command::new(env!("CARGO_BIN_EXE_camoufox"))
             .arg("serve")
@@ -32,6 +35,11 @@ impl Harness {
         let serving = server.clone();
         let worker = std::thread::spawn(move || {
             for r in serving.incoming_requests() {
+                // Keep the old document observable after beforeunload so navigation
+                // assertions must wait for the replacement document (R28).
+                if r.url().contains("?new") {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
                 let _ = r.respond(Response::from_string(r#"<!doctype html><style>body{margin:0}#b{position:absolute;left:600px;top:300px;width:100px;height:60px}#far{position:absolute;top:3000px}</style><button id=b>click</button><input id=i><button id=far>far</button><script>window.moves=0;window.before=0;window.clicks=0;document.addEventListener('pointermove',()=>moves++);document.addEventListener('mousedown',()=>before=moves);b.onclick=()=>clicks++;</script>"#).with_header(Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap()));
             }
         });
@@ -47,11 +55,16 @@ impl Harness {
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(10));
         }
-        let launched = h.call("Launch", json!({"no_humanize":off}));
+        let launched = h.call("Launch", json!({"no_humanize":off,"dialogs":dialogs}));
         assert_eq!(launched["ok"], true, "{launched}");
         h.id = launched["data"]["instance_id"].as_str().unwrap().into();
         assert_eq!(launched["data"]["humanize"], if off { "off" } else { "on" });
         assert_eq!(launched["data"]["move_interval_ms"], 8.0);
+        assert_eq!(
+            launched["data"].get("warnings").is_some(),
+            !off,
+            "{launched}"
+        );
         h.call_ok("NewPage", json!({}));
         h.call_ok(
             "Navigate",
@@ -78,6 +91,47 @@ impl Harness {
         let v = self.call(method, params);
         assert_eq!(v["ok"], true, "{v}");
         v["data"].clone()
+    }
+    fn wait_new_document(&self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            let result = (|| -> std::io::Result<Value> {
+                let mut stream = UnixStream::connect(self.socket())?;
+                let budget = end
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1));
+                if budget.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                stream.set_write_timeout(Some(budget))?;
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"method":"Evaluate","params":{
+                        "instance_id":self.id,"page_id":"p1","expression":"location.search === '?new'",
+                        "main_world":true,"timeout_secs":1
+                    }})
+                )?;
+                let budget = end
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(1));
+                if budget.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                stream.set_read_timeout(Some(budget))?;
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line)?;
+                serde_json::from_str(&line)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })();
+            if result.is_ok_and(|response| response["data"]["result"] == true) {
+                return;
+            }
+            std::thread::sleep(
+                Duration::from_millis(10).min(end.saturating_duration_since(Instant::now())),
+            );
+        }
+        panic!("navigation did not commit ?new within 5 s");
     }
     fn eval(&self, expr: &str) -> Value {
         self.call_ok("Evaluate", json!({"expression":expr,"main_world":true}))["result"].clone()
@@ -169,6 +223,25 @@ fn first_action_reports_125hz_warning() {
 
 #[test]
 #[ignore]
+fn warning_is_only_on_first_action_per_page() {
+    let h = Harness::new(false);
+    let first = h.call_ok("Fill", json!({"selector":"#i","value":"a"}));
+    assert_eq!(
+        first["warnings"],
+        json!(["running at 125 Hz (official Camoufox move interval 8 ms)"])
+    );
+    let second = h.call_ok("Type", json!({"text":"b"}));
+    assert!(second.get("warnings").is_none(), "{second}");
+    h.call_ok(
+        "Navigate",
+        json!({"url":format!("http://{}/",h.server.server_addr()),"wait_until":"load"}),
+    );
+    let later = h.call_ok("Fill", json!({"selector":"#i","value":"c"}));
+    assert!(later.get("warnings").is_none(), "{later}");
+}
+
+#[test]
+#[ignore]
 fn frame_fill_focuses_unfocused_field_and_reports_fallback() {
     let h = Harness::new(false);
     h.eval("const f=document.createElement('iframe');f.id='f';f.srcdoc='<input id=inner value=old><button id=target>target</button>';document.body.append(f);true");
@@ -199,12 +272,11 @@ fn navigation_during_click_stops_before_press() {
     let h = Harness::new(false);
     h.eval("document.addEventListener('pointermove',()=>location.href='?new',{once:true});true");
     let v = h.call("ClickSelector", json!({"selector":"#b"}));
+    h.wait_new_document();
     assert_eq!(v["kind"], "navigation", "{v}");
     assert!(v["data"]["path_completed"].as_f64().unwrap() < 1.0, "{v}");
     assert!(v["data"]["last_point"].is_array(), "{v}");
-    // R24: v159's coalescing queue may deliver one already-dispatched move
-    // after the new document commits; the driver cannot recall that move.
-    assert!(h.eval("window.moves").as_u64().unwrap() <= 1);
+    assert_eq!(h.eval("window.moves"), 0);
     assert_eq!(h.eval("window.clicks"), 0);
 }
 #[test]
@@ -213,6 +285,7 @@ fn navigation_during_type_stops_and_reports_pasted() {
     let h = Harness::new(false);
     h.eval("i.focus();i.onkeydown=e=>{if(e.code==='KeyA')location.href='?new'};true");
     let v = h.call("Type", json!({"text":"🙂abc"}));
+    h.wait_new_document();
     assert_eq!(v["kind"], "navigation", "{v}");
     assert_eq!(v["data"]["pasted"], json!(["🙂"]));
     assert_eq!(h.eval("i.value"), "");
@@ -234,6 +307,7 @@ fn fill_navigation_after_clear_sends_no_text_to_new_document() {
     let h = Harness::new(false);
     h.eval("i.value='old';i.oninput=()=>{if(i.value==='')location.href='?new'};true");
     let v = h.call("Fill", json!({"selector":"#i","value":"abc"}));
+    h.wait_new_document();
     assert_eq!(v["kind"], "navigation", "{v}");
     assert_eq!(h.eval("i.value"), "");
 }
@@ -305,23 +379,46 @@ fn overlay_covering_iframe_is_rejected() {
 #[test]
 #[ignore]
 fn unloading_document_stops_humanized_input() {
+    let h = Harness::new(false);
+    h.eval("document.addEventListener('pointermove',()=>location.href='?new',{once:true});true");
+    let result = h.call("ClickSelector", json!({"selector":"#b"}));
+    h.wait_new_document();
+    assert_eq!(result["kind"], "navigation", "{result}");
+    assert!(
+        result["data"]["path_completed"].as_f64().unwrap() < 1.0,
+        "{result}"
+    );
+    assert!(result["data"]["last_point"].is_array(), "{result}");
+}
+
+#[test]
+#[ignore]
+fn synthetic_lifecycle_events_do_not_block_humanized_input() {
     for event in ["beforeunload", "pagehide"] {
         let h = Harness::new(false);
-        h.eval(&format!(
-            "document.addEventListener('pointermove',()=>window.dispatchEvent(new Event({})),{{once:true}});true",
-            json!(event)
-        ));
-        let result = h.call("ClickSelector", json!({"selector":"#b"}));
-        assert_eq!(result["kind"], "navigation", "{event}: {result}");
-        assert!(
-            result["data"]["path_completed"].as_f64().unwrap() < 1.0,
-            "{event}: {result}"
-        );
-        assert!(result["data"]["last_point"].is_array(), "{event}: {result}");
-        assert_eq!(h.eval("window.clicks"), 0);
-        let moves = h.eval("window.moves");
-        let again = h.call("ClickSelector", json!({"selector":"#b"}));
-        assert_eq!(again["kind"], "navigation", "{event}: {again}");
-        assert_eq!(h.eval("window.moves"), moves, "input sent after {event}");
+        h.eval(&format!("document.addEventListener('pointermove',()=>window.dispatchEvent(new Event({})),{{once:true}});true",json!(event)));
+        h.call_ok("ClickSelector", json!({"selector":"#b"}));
+        h.call_ok("ClickSelector", json!({"selector":"#b"}));
+        assert_eq!(h.eval("window.clicks"), 2, "{event}");
     }
+}
+
+#[test]
+#[ignore]
+fn new_action_after_cancelled_beforeunload_proceeds() {
+    let h = Harness::with_dialogs(false, "dismiss");
+    h.call_ok("ClickSelector", json!({"selector":"#b"}));
+    h.eval("window.beforeUnloads=0;window.addEventListener('beforeunload',e=>{if(e.isTrusted){++window.beforeUnloads;e.preventDefault();e.returnValue='stay'}});true");
+    let _ = h.call(
+        "Evaluate",
+        json!({"expression":"location.href='?new';true","main_world":true}),
+    );
+    let end = Instant::now() + Duration::from_secs(5);
+    while h.eval("window.beforeUnloads") != 1 {
+        assert!(Instant::now() < end, "trusted beforeunload did not fire");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.eval("location.search"), "");
+    h.call_ok("ClickSelector", json!({"selector":"#b"}));
+    assert_eq!(h.eval("window.clicks"), 2);
 }

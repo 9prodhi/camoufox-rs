@@ -301,10 +301,13 @@ fn respond<T: Serialize>(result: Result<T, String>) -> DaemonResponse {
 fn launch_success_data(result: LaunchedInstance) -> serde_json::Value {
     let mut data =
         json!({"instance_id": result.instance_id, "version": result.version, "pid": result.pid});
-    data["humanize"] = json!(if result.humanize { "on" } else { "off" });
-    data["move_interval_ms"] = json!(result.move_interval_ms);
-    if result.move_interval_ms == 8.0 {
-        data["warnings"] = json!(["running at 125 Hz (official Camoufox move interval 8 ms)"]);
+    #[cfg(feature = "humanize")]
+    {
+        data["humanize"] = json!(if result.humanize { "on" } else { "off" });
+        data["move_interval_ms"] = json!(result.move_interval_ms);
+        if result.humanize && result.move_interval_ms == 8.0 {
+            data["warnings"] = json!([crate::api::input::OFFICIAL_WARNING]);
+        }
     }
     if let Some(path) = result.profile_dir {
         data["profile_dir"] = json!(path.to_string_lossy());
@@ -498,7 +501,9 @@ mod tests {
     fn launch_success_formats_non_utf8_profile_without_panicking() {
         use std::os::unix::ffi::OsStringExt;
         let data = launch_success_data(LaunchedInstance {
+            #[cfg(feature = "humanize")]
             humanize: false,
+            #[cfg(feature = "humanize")]
             move_interval_ms: 8.0,
             instance_id: "00000001".into(),
             version: None,
@@ -507,15 +512,33 @@ mod tests {
                 b"/profile-\xff".to_vec(),
             ))),
         });
-        assert_eq!(
-            data,
-            json!({
-                "instance_id": "00000001", "version": null, "pid": 123,
-                "profile_dir": "/profile-\u{fffd}",
-                "humanize":"off", "move_interval_ms":8.0,
-                "warnings":["running at 125 Hz (official Camoufox move interval 8 ms)"],
-            })
-        );
+        let expected = json!({"instance_id":"00000001","version":null,"pid":123,"profile_dir":"/profile-\u{fffd}"});
+        #[cfg(feature = "humanize")]
+        let expected = {
+            let mut expected = expected;
+            expected["humanize"] = json!("off");
+            expected["move_interval_ms"] = json!(8.0);
+            expected
+        };
+        assert_eq!(data, expected);
+    }
+
+    #[cfg(feature = "humanize")]
+    #[test]
+    fn launch_warning_only_when_humanize_is_on() {
+        for humanize in [false, true] {
+            let data = launch_success_data(LaunchedInstance {
+                humanize,
+                move_interval_ms: 8.0,
+                instance_id: "i".into(),
+                version: None,
+                pid: 1,
+                profile_dir: None,
+            });
+            assert_eq!(data["humanize"], if humanize { "on" } else { "off" });
+            assert_eq!(data["move_interval_ms"], 8.0);
+            assert_eq!(data.get("warnings").is_some(), humanize, "{data}");
+        }
     }
 
     #[test]

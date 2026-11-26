@@ -44,6 +44,14 @@ impl MoveTask {
     }
 }
 
+/// Use the task's smaller target dimension with the default trajectory settings.
+pub fn cfg_for(t: &MoveTask) -> SdConfig {
+    SdConfig {
+        target_width: t.target_width(),
+        ..Default::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Partition {
     SubPixel,

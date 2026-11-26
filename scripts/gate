@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Dependencies: bash, Python >=3.11 (tomllib), curl, unzip, flock, sha256sum.
+# GATE_MANIFEST / GATE_CACHE_DIR allow isolated offline self-tests.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+manifest=${GATE_MANIFEST:-$root/browsers.toml}
+cache=${GATE_CACHE_DIR:-$HOME/.cache/camoufox-rs-gate}
+
+fetch() (
+    local name=$1 metadata version url sha arch dir actual scratch
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo 'invalid browser name' >&2; exit 1; }
+    metadata=$(python3 - "$manifest" "$name" <<'PY'
+import re
+import sys
+import tomllib
+try:
+    with open(sys.argv[1], 'rb') as f:
+        entry = tomllib.load(f)['browsers'][sys.argv[2]]
+    values = [entry[key] for key in ('version', 'url', 'sha256', 'arch')]
+    if not all(isinstance(v, str) and v and '\n' not in v and '\r' not in v for v in values):
+        raise ValueError('manifest fields must be nonempty single-line strings')
+    if not re.fullmatch('[0-9a-f]{64}', values[2]):
+        raise ValueError('invalid sha256')
+    print('\n'.join(values))
+except (OSError, KeyError, ValueError) as exc:
+    sys.exit(f'invalid browser manifest: {exc}')
+PY
+    ) || exit 1
+    { IFS= read -r version; IFS= read -r url; IFS= read -r sha; IFS= read -r arch; } <<< "$metadata"
+    [[ $(uname -s) == Linux && "$arch" == "$(uname -m)" ]] || {
+        echo "unsupported platform: $(uname -s)/$(uname -m), pin requires Linux/$arch" >&2; exit 1;
+    }
+    mkdir -p "$cache" || exit 1
+    cache=$(cd "$cache" && pwd) || exit 1
+    dir="$cache/$name"
+    exec 9>"$cache/.$name.lock"
+    flock 9 || exit 1
+    if [[ -x "$dir/browser/camoufox" && -f "$dir/verified-sha256" ]] &&
+        [[ $(< "$dir/verified-sha256") == "$sha" ]]; then
+        printf '%s\n' "$dir/browser/camoufox"; exit 0
+    fi
+    scratch=$(mktemp -d "$cache/.$name.XXXXXX") || exit 1
+    trap 'rm -rf "$scratch"' EXIT
+    # Reuse only a matching, verified archive. An explicit fetch never trusts CAMOUFOX_BIN.
+    if [[ -f "$dir/archive.zip" ]]; then
+        cp "$dir/archive.zip" "$scratch/archive.zip" || exit 1
+    else
+        curl --fail --location --silent --show-error --connect-timeout 15 --max-time 1800 \
+            "$url" -o "$scratch/archive.zip" || exit 1
+    fi
+    actual=$(sha256sum "$scratch/archive.zip") || exit 1
+    actual=${actual%% *}
+    [[ "$actual" == "$sha" ]] || {
+        echo "sha256 mismatch for $name: expected $sha, got $actual" >&2; exit 1;
+    }
+    mkdir "$scratch/browser" || exit 1
+    unzip -q "$scratch/archive.zip" -d "$scratch/browser" >&2 || exit 1
+    [[ -x "$scratch/browser/camoufox" ]] || { echo 'archive lacks executable camoufox' >&2; exit 1; }
+    printf '%s\n' "$sha" > "$scratch/verified-sha256"
+    rm -rf "$dir" || exit 1
+    mv "$scratch" "$dir" || exit 1
+    printf '%s\n' "$dir/browser/camoufox"
+)
+
+browser_tier() {
+    local tier=$1 name="official-159-$(uname -m)" browser reason features test
+    # Do not inherit an arbitrary, potentially unpinned CAMOUFOX_BIN.
+    if ! browser=$(fetch "$name"); then
+        # fetch diagnostics above give the detailed cause; keep the SKIP line machine-readable.
+        reason='fetch or verification failed; see diagnostics'
+        printf 'SKIP %s: pinned browser %s not available (%s)\n' "$tier" "$name" "$reason"
+        [[ ${GATE_REQUIRE_BROWSERS:-0} != 1 ]]
+        return
+    fi
+    if [[ "$tier" == pbt-browser ]]; then
+        (cd pbt && CAMOUFOX_BIN="$browser" cargo test --features browser -- --ignored --test-threads=1)
+        return
+    fi
+    features=cli
+    [[ "$tier" == tier1 ]] || features=cli,humanize
+    (
+        export CAMOUFOX_BIN="$browser"
+        if [[ "$tier" == tier2 ]]; then export CAMOUFOX_HUMANIZE=0; else unset CAMOUFOX_HUMANIZE; fi
+        for test in integration launch_profile network_cassette cli_regression; do
+            cargo test --features "$features" --test "$test" -- --ignored --test-threads=1 || exit "$?"
+        done
+    )
+}
+
+run_tier() {
+    case "$1" in
+        unit)
+            cargo test && cargo test --features cli && cargo test --features cli,humanize &&
+                (cd pbt && cargo test) ;;
+        tier1|tier2|tier3|pbt-browser) browser_tier "$1" ;;
+        pbt) (cd pbt && cargo test) ;;
+        all) local tier; for tier in unit tier1 tier2 tier3 pbt pbt-browser; do run_tier "$tier" || return "$?"; done ;;
+        *) echo "unknown tier: $1" >&2; return 2 ;;
+    esac
+}
+if [[ ${1:-} == fetch ]]; then
+    [[ $# == 2 ]] || { echo 'usage: scripts/gate fetch <name>' >&2; exit 2; }
+    fetch "$2"
+else
+    [[ $# -gt 0 ]] || { echo 'usage: scripts/gate <unit|tier1|tier2|tier3|pbt|pbt-browser|all>…' >&2; exit 2; }
+    # Validate all arguments before running any tier.
+    for tier in "$@"; do
+        case "$tier" in unit|tier1|tier2|tier3|pbt|pbt-browser|all) ;; *) echo "unknown tier: $tier" >&2; exit 2 ;; esac
+    done
+    for tier in "$@"; do run_tier "$tier"; done
+fi

@@ -260,97 +260,6 @@ fn scoped_error(frames: &[String], error: ProtocolError) -> String {
     scope_message(frames, message)
 }
 
-/// Map a key name to the `(code, key, key_code)` triple Juggler expects.
-///
-/// Accepts the common named keys plus any single printable character.
-///
-/// # Why no `text`
-///
-/// Juggler's `Page.dispatchKeyEvent` routes a keydown through
-/// `commitCompositionWith(text, …)` whenever `text` is present *and differs
-/// from* `key` — i.e. it treats it as an IME composition commit, and the page
-/// then observes `event.key === "Process"` instead of the real key. Sending
-/// `Enter` with `text: "\r"` therefore never submits a form. Omitting `text`
-/// takes the plain `keydown` path and lets Gecko derive the character itself,
-/// which is correct for both named keys and printable characters.
-fn key_descriptor(name: &str) -> Result<(String, String, u32), String> {
-    let named: Option<(&str, &str, u32)> = match name {
-        "Enter" | "Return" => Some(("Enter", "Enter", 13)),
-        "Tab" => Some(("Tab", "Tab", 9)),
-        "Escape" | "Esc" => Some(("Escape", "Escape", 27)),
-        "Backspace" => Some(("Backspace", "Backspace", 8)),
-        "Delete" => Some(("Delete", "Delete", 46)),
-        "ArrowUp" => Some(("ArrowUp", "ArrowUp", 38)),
-        "ArrowDown" => Some(("ArrowDown", "ArrowDown", 40)),
-        "ArrowLeft" => Some(("ArrowLeft", "ArrowLeft", 37)),
-        "ArrowRight" => Some(("ArrowRight", "ArrowRight", 39)),
-        "Home" => Some(("Home", "Home", 36)),
-        "End" => Some(("End", "End", 35)),
-        "PageUp" => Some(("PageUp", "PageUp", 33)),
-        "PageDown" => Some(("PageDown", "PageDown", 34)),
-        "Space" => Some(("Space", " ", 32)),
-        _ => None,
-    };
-
-    if let Some((code, key, key_code)) = named {
-        return Ok((code.to_string(), key.to_string(), key_code));
-    }
-
-    // Single printable character.
-    let mut chars = name.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) if !c.is_control() => {
-            let upper = c.to_ascii_uppercase();
-            if c.is_ascii_alphabetic() {
-                Ok((format!("Key{upper}"), c.to_string(), upper as u32))
-            } else if c.is_ascii_digit() {
-                // Digit keyCodes are the ASCII codepoint (48–57).
-                Ok((format!("Digit{c}"), c.to_string(), c as u32))
-            } else if let Some((code, key_code)) = punctuation_descriptor(c) {
-                Ok((code.to_string(), c.to_string(), key_code))
-            } else {
-                // Unmapped character (e.g. non-US-layout input): no standard
-                // `code` name; fall back to the uppercase codepoint for the
-                // legacy `keyCode`. Best effort — pages reading `event.key`
-                // still see the correct character.
-                Ok((String::new(), c.to_string(), upper as u32))
-            }
-        }
-        _ => Err(format!(
-            "unknown key {name:?}; use a single character or one of: \
-             Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, \
-             ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space"
-        )),
-    }
-}
-
-/// Map a US-layout punctuation character to its `(code, keyCode)`.
-///
-/// The legacy `keyCode` for punctuation is NOT the character's codepoint —
-/// e.g. `.` is codepoint 46, which is *Delete's* keyCode, so a page reading
-/// `event.keyCode` would misread `press .` as Delete. This returns the real
-/// US-layout `keyCode` and the physical `code`. Shifted variants (`:` `<`
-/// `?` …) share the unshifted key's code. Returns `None` for anything not in
-/// the standard set, so the caller can fall back to codepoint best-effort.
-fn punctuation_descriptor(c: char) -> Option<(&'static str, u32)> {
-    let desc = match c {
-        ';' | ':' => ("Semicolon", 186),
-        '=' | '+' => ("Equal", 187),
-        ',' | '<' => ("Comma", 188),
-        '-' | '_' => ("Minus", 189),
-        '.' | '>' => ("Period", 190),
-        '/' | '?' => ("Slash", 191),
-        '`' | '~' => ("Backquote", 192),
-        '[' | '{' => ("BracketLeft", 219),
-        '\\' | '|' => ("Backslash", 220),
-        ']' | '}' => ("BracketRight", 221),
-        '\'' | '"' => ("Quote", 222),
-        ' ' => ("Space", 32),
-        _ => return None,
-    };
-    Some(desc)
-}
-
 // ---------------------------------------------------------------------------
 // ManagedMainFrame
 // ---------------------------------------------------------------------------
@@ -1602,16 +1511,17 @@ impl Instance {
         let _selectors = crate::api::selectors::SelectorScope::enter();
         let deadline = std::time::Instant::now() + timeout;
         let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
-        let (code, key_name, key_code) = key_descriptor(key)?;
+        let descriptor = crate::api::input::keys::key_descriptor(key)?;
         let mp = self.page(page_id)?;
         self.focus_frame(page_id, frames, remaining())?;
 
-        // `text` is deliberately omitted — see `key_descriptor`.
+        // `text` is deliberately omitted — see `api::input::keys::key_descriptor`.
+        // `press` retains its existing payload; Shift is only used by typing.
         let make = |kind: &str| KeyEventParams {
             r#type: kind.to_string(),
-            key_code,
-            code: code.clone(),
-            key: key_name.clone(),
+            key_code: descriptor.key_code,
+            code: descriptor.code.clone(),
+            key: descriptor.key.clone(),
             repeat: false,
             location: 0,
             text: None,
@@ -3429,65 +3339,6 @@ mod tests {
         assert!(!literal.contains('\u{2028}'), "U+2028 escaped");
         assert!(!literal.contains('\u{2029}'), "U+2029 escaped");
         assert!(literal.contains("\\u2028") && literal.contains("\\u2029"));
-    }
-
-    /// Named keys map to the codes Gecko expects.
-    #[test]
-    fn key_descriptor_maps_named_keys() {
-        assert_eq!(
-            key_descriptor("Enter").unwrap(),
-            ("Enter".to_string(), "Enter".to_string(), 13)
-        );
-        assert_eq!(
-            key_descriptor("ArrowDown").unwrap(),
-            ("ArrowDown".to_string(), "ArrowDown".to_string(), 40)
-        );
-        // Aliases resolve to the canonical key.
-        assert_eq!(key_descriptor("Return").unwrap().1, "Enter");
-        assert_eq!(key_descriptor("Esc").unwrap().1, "Escape");
-    }
-
-    /// Single printable characters get a `KeyX`/`DigitN` code and the
-    /// uppercase key code, matching a US layout.
-    #[test]
-    fn key_descriptor_maps_single_characters() {
-        assert_eq!(
-            key_descriptor("a").unwrap(),
-            ("KeyA".to_string(), "a".to_string(), 'A' as u32)
-        );
-        assert_eq!(
-            key_descriptor("7").unwrap(),
-            ("Digit7".to_string(), "7".to_string(), '7' as u32)
-        );
-        // Punctuation resolves to its real US-layout `code` and legacy
-        // `keyCode` — NOT the raw codepoint. `.` must be Period/190, never
-        // codepoint 46 (which is Delete's keyCode).
-        assert_eq!(
-            key_descriptor(".").unwrap(),
-            ("Period".to_string(), ".".to_string(), 190)
-        );
-        assert_eq!(
-            key_descriptor("/").unwrap(),
-            ("Slash".to_string(), "/".to_string(), 191)
-        );
-        assert_eq!(
-            key_descriptor(";").unwrap(),
-            ("Semicolon".to_string(), ";".to_string(), 186)
-        );
-        // Shifted variants share the unshifted key's code/keyCode.
-        assert_eq!(
-            key_descriptor("?").unwrap(),
-            ("Slash".to_string(), "?".to_string(), 191)
-        );
-    }
-
-    /// Unknown multi-character key names are rejected with a helpful message
-    /// rather than silently dispatching a bogus event.
-    #[test]
-    fn key_descriptor_rejects_unknown_names() {
-        let err = key_descriptor("Frobnicate").unwrap_err();
-        assert!(err.contains("unknown key"), "got: {err}");
-        assert!(err.contains("Enter"), "error lists valid keys: {err}");
     }
 
     /// A browser install directory holding a Camoufox `application.ini` for

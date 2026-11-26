@@ -20,7 +20,7 @@ pub struct MoveInterval {
 
 /// Use the browser declaration, or the official cadence when absent.
 pub fn declared(browser_value: Option<f64>) -> MoveInterval {
-    match browser_value {
+    match browser_value.filter(|ms| ms.is_finite() && *ms > 0.0) {
         Some(ms) => MoveInterval {
             ms,
             source: IntervalSource::Declared,
@@ -106,6 +106,15 @@ pub fn reconcile(declared: MoveInterval, measured: Option<f64>) -> IntervalCheck
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_declarations_are_absent() {
+        for ms in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -2.0] {
+            let interval = declared(Some(ms));
+            assert_eq!(interval.ms, 8.0);
+            assert_eq!(interval.source, IntervalSource::Default);
+        }
+    }
 
     #[test]
     fn absent_field_defaults_to_8() {

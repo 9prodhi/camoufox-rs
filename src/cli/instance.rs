@@ -299,6 +299,8 @@ pub struct ManagedMainFrame {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct LaunchOptions {
+    /// Resolve the input mode at launch.
+    pub humanize: HumanizeChoice,
     /// `None` means headless.
     pub headless: Option<bool>,
     /// Camoufox executable; `None` uses the default install location.
@@ -312,6 +314,39 @@ pub struct LaunchOptions {
     /// Absolute path; created with mode 0700 or group/other permissions removed, canonicalized, must be empty or an existing profile, never deleted on stop.
     pub profile_dir: Option<String>,
 }
+
+/// Launch-time override for humanized input.
+#[derive(Debug, Clone, Default)]
+pub enum HumanizeChoice {
+    #[default]
+    Default,
+    Off,
+    Profile(PathBuf),
+}
+impl HumanizeChoice {
+    #[cfg(any(feature = "humanize", test))]
+    fn enabled(&self, env: Option<&str>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Profile(_) => true,
+            Self::Default => cfg!(feature = "humanize") && env != Some("0"),
+        }
+    }
+    #[cfg(feature = "humanize")]
+    fn profile(&self) -> Result<Option<crate::api::input::profile::HumanProfile>, String> {
+        if !self.enabled(std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref()) {
+            return Ok(None);
+        }
+        match self {
+            Self::Profile(p) => crate::api::input::profile::HumanProfile::load(p)
+                .map(Some)
+                .map_err(|e| format!("invalid argument: {e}")),
+            _ => Ok(Some(Default::default())),
+        }
+    }
+}
+#[cfg(feature = "humanize")]
+mod humanized;
 
 impl LaunchOptions {
     /// Browser-context options derived from the launch flags.
@@ -442,6 +477,10 @@ fn prepare_profile_dir_impl(
 
 /// Browser launch details used to construct the daemon success response.
 pub(crate) struct LaunchedInstance {
+    #[cfg(feature = "humanize")]
+    pub humanize: bool,
+    #[cfg(feature = "humanize")]
+    pub move_interval_ms: f64,
     /// Allocated instance identifier.
     pub instance_id: String,
     /// Browser version when available.
@@ -454,6 +493,10 @@ pub(crate) struct LaunchedInstance {
 
 /// A running Camoufox browser instance managed by the daemon.
 pub struct Instance {
+    #[cfg(feature = "humanize")]
+    human_profile: Option<crate::api::input::profile::HumanProfile>,
+    #[cfg(feature = "humanize")]
+    humanizers: HashMap<String, crate::api::input::Humanizer>,
     instance_id: String,
     pub browser: Browser,
     pub child: Child,
@@ -1680,6 +1723,8 @@ impl Instance {
             .pages
             .remove(page_id)
             .ok_or_else(|| format!("page {page_id} not found"))?;
+        #[cfg(feature = "humanize")]
+        self.humanizers.remove(page_id);
         self.record_closed_page(page_id.to_string());
         if mp.main_frame.is_crashed() {
             let _ = mp.main_frame.close();
@@ -2039,6 +2084,16 @@ impl InstanceManager {
         if self.is_closing() {
             return Err("daemon shutting down".into());
         }
+        #[cfg(not(feature = "humanize"))]
+        if matches!(options.humanize, HumanizeChoice::Profile(_)) {
+            return Err("this camoufox binary was built without the humanize feature".into());
+        }
+        #[cfg(feature = "humanize")]
+        let human_profile = options.humanize.profile()?;
+        #[cfg(feature = "humanize")]
+        let humanize = options
+            .humanize
+            .enabled(std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref());
         if let Some(ref dir) = options.downloads_dir {
             if !dir.is_absolute() {
                 return Err("--downloads-dir must be an absolute path".to_string());
@@ -2125,6 +2180,11 @@ impl InstanceManager {
         .map_err(|e| format!("bootstrap failed: {}", e.message))?;
 
         let version = browser.version().map(|s| s.to_owned());
+        #[cfg(feature = "humanize")]
+        let move_interval_ms = browser
+            .move_interval_ms()
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .unwrap_or(8.0);
 
         // Persistent profiles store browsing data in Firefox's default context.
         // Temporary profiles keep using an isolated, remove-on-detach context.
@@ -2143,6 +2203,10 @@ impl InstanceManager {
         let download_guards = download_log.subscribe(browser.connection());
 
         let instance = Instance {
+            #[cfg(feature = "humanize")]
+            human_profile,
+            #[cfg(feature = "humanize")]
+            humanizers: HashMap::new(),
             instance_id: instance_id.clone(),
             browser,
             child: child.into_child(),
@@ -2186,6 +2250,10 @@ impl InstanceManager {
         );
 
         Ok(LaunchedInstance {
+            #[cfg(feature = "humanize")]
+            humanize,
+            #[cfg(feature = "humanize")]
+            move_interval_ms,
             instance_id,
             version,
             pid,
@@ -3140,6 +3208,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn env_zero_disables_default() {
+        assert!(!HumanizeChoice::Default.enabled(Some("0")));
+        assert!(!HumanizeChoice::Off.enabled(None));
+        assert_eq!(
+            HumanizeChoice::Default.enabled(None),
+            cfg!(feature = "humanize")
+        );
+        assert!(HumanizeChoice::Profile("p".into()).enabled(Some("0")));
+    }
+
+    #[test]
     fn upload_paths_accept_regular_files_and_symlinks_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("fixture one.txt");
@@ -3544,6 +3623,10 @@ mod tests {
         let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         child.wait().unwrap();
         let mut instance = Instance {
+            #[cfg(feature = "humanize")]
+            human_profile: None,
+            #[cfg(feature = "humanize")]
+            humanizers: HashMap::new(),
             instance_id: "test".into(),
             browser,
             child,

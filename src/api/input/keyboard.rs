@@ -1,5 +1,6 @@
 //! Humanized per-key typing and explicit paste fallback.
 
+use super::Interruption;
 use super::{
     keys::{char_descriptor, KeyDescriptor},
     pacing::{compress, run_paced, Clock, InputSink, Stop, SystemClock, Timed, TimedEvent},
@@ -79,7 +80,12 @@ pub struct TypeOutcome {
 
 #[derive(Debug)]
 pub enum TypeError {
-    Stopped { reason: String, typed: usize },
+    Stopped {
+        kind: Interruption,
+        reason: String,
+        typed: usize,
+        pasted: Vec<String>,
+    },
     // Reserved for the action layer's pre-dispatch protocol failures.
     Protocol(ProtocolError),
 }
@@ -87,7 +93,7 @@ pub enum TypeError {
 impl fmt::Display for TypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stopped { reason, typed } => {
+            Self::Stopped { reason, typed, .. } => {
                 write!(f, "typing stopped after {typed} characters: {reason}")
             }
             Self::Protocol(error) => error.fmt(f),
@@ -194,18 +200,16 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
         * 1000.0;
     let compressed = compress(&mut events, budget_ms);
     let result = run_paced(sink, clock, &events, deadline);
-    let (sent, reason, safe_cleanup) = match result {
-        Ok(progress) => (progress.sent, None, false),
+    let (sent, interruption) = match result {
+        Ok(progress) => (progress.sent, None),
         Err(Stop::Dialog(error, progress) | Stop::Error(error, progress)) => {
-            let safe = !navigation_like(&error);
-            (progress.sent, Some(error.to_string()), safe)
+            (progress.sent, Some(Interruption::Protocol(Box::new(error))))
         }
-        Err(Stop::Deadline(progress)) => (
-            progress.sent,
-            Some("timeout: typing deadline exhausted".into()),
-            true,
-        ),
+        Err(Stop::Deadline(progress)) => (progress.sent, Some(Interruption::Deadline)),
     };
+    let safe_cleanup = interruption
+        .as_ref()
+        .is_some_and(Interruption::safe_cleanup);
     if safe_cleanup {
         let last_shift = events[..sent]
             .iter()
@@ -220,7 +224,7 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
             let budget = deadline
                 .saturating_duration_since(clock.now())
                 .max(Duration::from_millis(250));
-            let _ = sink.key(release, budget);
+            let _ = sink.cleanup_key(release, budget);
         }
     }
     let mut typed = 0;
@@ -235,8 +239,13 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
             _ => {}
         }
     }
-    match reason {
-        Some(reason) => Err(TypeError::Stopped { reason, typed }),
+    match interruption {
+        Some(kind) => Err(TypeError::Stopped {
+            reason: kind.to_string(),
+            kind,
+            typed,
+            pasted,
+        }),
         None => Ok(TypeOutcome {
             typed,
             pasted,
@@ -246,7 +255,7 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
 }
 
 /// Context destruction/navigation normally arrive as generic Response errors.
-fn navigation_like(error: &ProtocolError) -> bool {
+pub(crate) fn navigation_like(error: &ProtocolError) -> bool {
     if matches!(
         error.kind,
         ProtocolErrorKind::FrameDetached

@@ -63,6 +63,12 @@ pub enum Command {
 
     /// Launch a new browser instance.
     Launch {
+        /// Disable humanized input.
+        #[arg(long, conflicts_with = "humanize_profile")]
+        no_humanize: bool,
+        /// Load a humanized input profile.
+        #[arg(long)]
+        humanize_profile: Option<PathBuf>,
         /// Run in headed mode (show browser window).
         #[arg(long)]
         headed: bool,

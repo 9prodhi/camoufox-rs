@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Held-button move characterization</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 32px; }
+  input { display: block; width: 420px; margin: 0 0 40px; }
+  canvas { display: block; border: 1px solid black; touch-action: none; }
+</style>
+<input id="slider" type="range" min="0" max="100" value="0" aria-label="Drag slider">
+<canvas id="canvas" width="500" height="180"></canvas>
+<script>
+  // Publish through the DOM so the test can read from the isolated world.
+  let frame = 0;
+  let records = [];
+  function tick() {
+    frame++;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+  document.addEventListener('drag-reset', () => {
+    records = [];
+    document.body.dataset.moves = '[]';
+  });
+  document.addEventListener('pointermove', event => {
+    if (!(event.buttons & 1)) return;
+    records.push({
+      frame,
+      time: event.timeStamp,
+      coalesced: event.getCoalescedEvents().length
+    });
+    document.body.dataset.moves = JSON.stringify(records);
+  }, true);
+  const canvas = document.getElementById('canvas');
+  const context = canvas.getContext('2d');
+  canvas.addEventListener('pointerdown', event => {
+    canvas.setPointerCapture(event.pointerId);
+    context.beginPath();
+    context.moveTo(event.offsetX, event.offsetY);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (!(event.buttons & 1)) return;
+    context.lineTo(event.offsetX, event.offsetY);
+    context.stroke();
+  });
+</script>

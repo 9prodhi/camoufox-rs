@@ -91,6 +91,51 @@ CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/cam
 
 **Follow-up:** [Task 17 in the humanized-input plan](../docs/superpowers/plans/2026-11-26-humanized-input.md) owns follow-up on the held-button gap; this task only measures and documents it. Timing and frame indices can vary by host/load. The test fails loudly if the median exceeds one, the recording has fewer than eight occupied frames, the slider fails to drag, or the browser is not v159. It does not establish human-likeness or guarantee that all possible changes in dispatch shape are detected.
 
+## F-5 — Emoji insertion exposes a paste chord (resolved by R31)
+
+- **Status:** resolved by orchestrator ruling **R31**; this is expected Camoufox paste shape, not a library defect.
+- **Property:** `prop_typing_shape` in `tests/browser_keyboard.rs`.
+- **Witness:** `"🦊"`, shrunk from `"2h Vg🦊IJe\"8Fb\\Cf"` (1 of 6 shrink candidates accepted).
+- **Original expectation:** no non-Shift keydown/keyup events for this wholly unmappable string.
+- **Observed:** ControlLeft keydown, KeyV keydown, `beforeinput(inputType=insertFromPaste,data=🦊)`, KeyV keyup, ControlLeft keyup. Final textarea value is correct. The original count was 2 versus 0 for each key direction.
+- **Resolution:** Camoufox implements insertText as a human paste chord. The property now asserts exactly this five-event sequence around every paste and excludes only those four validated key events from mappable-character counts. Other key events remain counted, and descriptor, Shift, pasted-run, beforeinput-data, and final-value assertions remain unchanged.
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=16798344672609909821:0 cargo test --features browser --test browser_keyboard -- --ignored --test-threads=1
+```
+
+## F-6 — Guarded first-move gaps violate interval multiples (open, R32)
+
+- **Status:** open in this worktree; library fix owned by another lane under ruling **R32**.
+- **Owner:** library humanizer/mouse planner.
+- **Property:** `prop_gap_multiples` in `tests/browser_mouse.rs`; its assertion is unchanged.
+- **Original witness:** `MoveTask { start: (423.75, 373.5), target: TargetRect { x: 538.0, y: 139.75, w: 4.5, h: 4.25 }, seed: 3265774102319374258 }`.
+- **Shrunk witness:** same target/seed, start `(540.0,142.0)` (1 of 1 candidates accepted in the final Task 15 run). Timing measures the FIRST Humanizer move from its origin to the generated target, including per-event navigation checks. Shrinking the generated start does not minimize that effective movement distance; this witness is not claimed minimal.
+- **Expected:** consecutive interior coalesced timestamps differ by a whole multiple of the declared/default **8 ms** interval, ±1 ms, with first/last frames exempt.
+- **Observed:** interior timestamps **616,630**, gap **14 ms** (2 ms from the nearest multiple). Another run observed **30 ms**, also outside tolerance. Many gaps were approximately 16–17 ms. No tolerance or assertion was relaxed.
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=8322004371889212611:0 cargo test --features browser --test browser_mouse prop_gap_multiples -- --ignored --test-threads=1
+```
+
+**Follow-up:** ruling R32 assigns the library fix to the humanizer/mouse lane. Browser mouse timing remains expected to fail here until that fix lands; this entry intentionally stays open pending integration and replay.
+
+## F-7 — Browser pointer path violates neighboring-step bound (open, R33)
+
+- **Status:** open in this worktree; library fix owned by another lane under ruling **R33**.
+- **Owner:** library humanizer/mouse planner.
+- **Property:** `prop_no_jump` in `tests/browser_mouse.rs`; its R13 assertion is unchanged.
+- **Witness:** `MoveTask { start: (0.0, 719.0), target: TargetRect { x: 1277.0, y: 717.0, w: 3.0, h: 3.0 }, seed: 792617135540706828 }`.
+- **Expected:** every nonzero step `s_i <= 3 * max(s_(i-1), s_(i+1), 2.0 px)`; missing neighbors count as zero.
+- **Observed:** step 8 was **1016 px** with neighbors **16 px** and **23 px**, giving an allowed bound of **69 px**. Other runs reproduced a **1029 px** step with roughly 14/20 px neighbors. The recorder includes all coalesced coordinates, using the pointermove coordinate only for an empty coalesced list.
+- **Shrinking limitation:** hooks include mapped-edge candidates, but ephyra reported 0 of 0 candidates accepted for this replay. This reproducible witness is not claimed minimal. The failure persists after recorder-readiness and scrollbar fixture corrections; clipping/off-viewport intermediate samples are investigation leads, not an established diagnosis.
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=2509513408811716215:5 cargo test --features browser --test browser_mouse prop_no_jump -- --ignored --test-threads=1
+```
+
+**Follow-up:** ruling R33 assigns the library fix to the humanizer/mouse lane. Browser no-jump remains expected to fail here until that fix lands; this entry intentionally stays open pending integration and replay.
+
 ## Triaged as test bugs
 
 `sd_sample_intervals_within_clamp` once observed **25.000000000000114 ms** from subtraction of accumulated floating-point timestamps. This was a test precision bug, not a fourth finding. The already-landed `1e-9 ms` tolerance addresses it; the property remains enabled. Its tested input set and assertions are unchanged; ruling R12 moved the distance >= 1 precondition from an in-body `assume!` into the generator filter so shrink candidates respect it.

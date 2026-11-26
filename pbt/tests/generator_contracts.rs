@@ -80,7 +80,15 @@ fn every_partition_is_generated() {
     for (label, share) in &report.covers {
         assert!(*share >= 0.05, "{label}: share {share:.4}");
     }
-    assert!(report.health.is_empty(), "{report}");
+    // Wall-clock generation/property ratios depend on host scheduling. Keep
+    // structural health warnings fatal, but do not turn CPU load into a flake.
+    assert!(
+        report
+            .health
+            .iter()
+            .all(|warning| warning.kind == "slow_generation"),
+        "{report}"
+    );
 }
 
 #[test]

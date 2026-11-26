@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<style>
+  html { scroll-behavior: auto; scrollbar-width: none; }
+  body { margin: 0; min-height: 12000px; }
+  #target { position: absolute; background: #68b; }
+  #input { position: absolute; left: 10px; top: 10px; width: 500px; }
+  #rec { position: fixed; left: 0; bottom: 0; pointer-events: none; max-height: 0; overflow: hidden; }
+</style>
+<div id="target"></div><textarea id="input"></textarea><pre id="rec">[]</pre>
+<script>
+const events = [];
+addEventListener('reset-recorder', () => {
+  events.length = 0;
+  document.querySelector('#rec').textContent = '[]';
+});
+for (const type of ['pointermove', 'pointerdown', 'pointerup', 'click',
+                    'keydown', 'keyup', 'beforeinput', 'wheel', 'scroll']) {
+  addEventListener(type, e => {
+    const coalesced = type === 'pointermove' ? e.getCoalescedEvents() : [];
+    events.push({type, timeStamp: e.timeStamp, x: e.clientX, y: e.clientY,
+      coalescedCount: coalesced.length,
+      coalesced: coalesced.map(p => ({timeStamp: p.timeStamp, x: p.clientX, y: p.clientY})),
+      key: e.key, code: e.code, shiftKey: e.shiftKey,
+      inputType: e.inputType, data: e.data, deltaMode: e.deltaMode, deltaY: e.deltaY});
+  }, {capture: true, passive: true});
+}
+setInterval(() => { document.querySelector('#rec').textContent = JSON.stringify(events); }, 50);
+document.querySelector('#rec').dataset.ready = 'true';
+</script>

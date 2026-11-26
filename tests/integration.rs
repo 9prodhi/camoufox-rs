@@ -26,6 +26,181 @@ use camoufox::transport::pipe::PipeTransport;
 
 mod fixtures;
 
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn coordinate_click_honours_timeout() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let receiver = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut stream, _) = loop {
+            match listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "CLI did not send a request");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept CLI request: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        stream.write_all(b"{\"ok\":true}\n").unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    });
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_camoufox"))
+        .arg("--socket")
+        .arg(&socket)
+        .args(["click", "I", "P", "10", "10", "--timeout", "3"])
+        .output()
+        .unwrap();
+    let request = receiver.join().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(request["method"], "Click");
+    assert_eq!(request["params"]["timeout_secs"], 3);
+}
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+#[ignore]
+fn queued_click_after_client_timeout_never_runs() {
+    use camoufox::cli::client::send_request;
+    use camoufox::cli::instance::{InstanceManager, LaunchOptions};
+    use camoufox::cli::ipc::DaemonRequest;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+
+    struct PrivateDaemon {
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+    }
+    impl Drop for PrivateDaemon {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(thread) = self.thread.take() {
+                let result = thread.join();
+                if !std::thread::panicking() {
+                    result.unwrap().unwrap();
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let manager = Arc::new(InstanceManager::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    let _daemon = PrivateDaemon {
+        stop: Arc::clone(&stop),
+        thread: Some(std::thread::spawn({
+            let manager = Arc::clone(&manager);
+            move || camoufox::cli::daemon::serve_on(listener, manager, stop)
+        })),
+    };
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", server.server_addr().to_ip().unwrap());
+    let (blocking_tx, blocking_rx) = mpsc::channel();
+    let fixture = std::thread::spawn(move || loop {
+        let request = server
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .unwrap();
+        let blocking = request.url() == "/blocking";
+        let body = if request.url() == "/" {
+            r#"<link rel="icon" href="data:,"><button id="b" onclick="window.clicks++">Click</button><script>window.clicks=0</script>"#
+        } else {
+            "ok"
+        };
+        request
+            .respond(tiny_http::Response::from_string(body).with_header(
+                tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
+            ))
+            .unwrap();
+        if blocking {
+            blocking_tx.send(()).unwrap();
+            break;
+        }
+    });
+    let (instance, _, _) = manager.launch_with(&LaunchOptions::default()).unwrap();
+    let page = manager.new_page(&instance).unwrap();
+    manager
+        .navigate(
+            &instance,
+            &page,
+            &url,
+            Duration::from_secs(30),
+            Some("load"),
+        )
+        .unwrap();
+
+    let blocker = std::thread::spawn({
+        let socket = socket.clone();
+        let instance_id = instance.clone();
+        let page_id = page.clone();
+        move || {
+            send_request(&socket, &DaemonRequest::Evaluate {
+            instance_id,
+            page_id,
+            expression: "(() => { const xhr = new XMLHttpRequest(); xhr.open('GET', '/blocking', false); xhr.send(); const end = performance.now() + 5000; while (performance.now() < end) {} return true; })()".into(),
+            main_world: true,
+            timeout_secs: 15,
+            frames: vec![],
+        })
+        }
+    });
+    // The synchronous XHR proves evaluate holds the instance lock before click queues.
+    blocking_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    fixture.join().unwrap();
+    assert!(
+        !blocker.is_finished(),
+        "blocking evaluate ended before click queued"
+    );
+    let click = std::thread::spawn({
+        let socket = socket.clone();
+        let instance_id = instance.clone();
+        let page_id = page.clone();
+        move || {
+            send_request(
+                &socket,
+                &DaemonRequest::ClickSelector {
+                    instance_id,
+                    page_id,
+                    selector: "#b".into(),
+                    frames: vec![],
+                    timeout_secs: 1,
+                },
+            )
+        }
+    });
+    let blocked_response = blocker.join().unwrap().unwrap();
+    let click_response = click.join().unwrap().unwrap();
+    let count = manager
+        .evaluate_main_world(&instance, &page, "window.clicks", Duration::from_secs(5))
+        .unwrap();
+    assert!(blocked_response.ok, "{blocked_response:?}");
+    assert_eq!(
+        count, 0,
+        "expired queued click reached the page: {click_response:?}"
+    );
+    assert!(!click_response.ok);
+    assert_eq!(click_response.kind.as_deref(), Some("timeout"));
+}
+
 /// Exercise both output modes through the real CLI and a private daemon socket.
 #[cfg(feature = "cli")]
 #[test]

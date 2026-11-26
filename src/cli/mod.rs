@@ -2,6 +2,7 @@ pub(crate) mod cassette;
 pub mod client;
 pub mod commands;
 pub mod daemon;
+pub(crate) mod deadline;
 pub mod downloads;
 pub mod error_kind;
 pub mod instance;

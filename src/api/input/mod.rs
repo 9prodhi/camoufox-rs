@@ -15,6 +15,8 @@ pub mod pacing;
 #[cfg(feature = "humanize")]
 pub mod profile;
 #[cfg(feature = "humanize")]
+pub mod rng;
+#[cfg(feature = "humanize")]
 pub mod sigmadrift;
 #[cfg(feature = "humanize")]
 pub mod wheel;

@@ -232,7 +232,13 @@ fn failure(error: HumanizeError, request: &DaemonRequest) -> DaemonResponse {
                 .get("dialog")
                 .cloned()
                 .and_then(|d| serde_json::from_value(d).ok());
-            let value = crate::cli::daemon::with_dialog(value, InteractionOutcome { dialog });
+            let value = crate::cli::daemon::with_dialog(
+                value,
+                InteractionOutcome {
+                    dialog,
+                    ..Default::default()
+                },
+            );
             return DaemonResponse::ok(value);
         }
     };
@@ -266,123 +272,75 @@ impl Instance {
         })
     }
 }
-impl InstanceManager {
-    /// Return None for raw instances, preserving their original dispatch path.
-    pub(crate) fn humanized_request(
-        &self,
-        request: &DaemonRequest,
-        cap: Duration,
-    ) -> Option<DaemonResponse> {
-        use DaemonRequest::*;
-        let (instance_id, page_id, frames) = match request {
-            Click {
-                instance_id,
-                page_id,
-                ..
+/// Execute a selected humanized action; mode selection belongs to the manager.
+pub(super) fn execute(
+    inst: &mut Instance,
+    profile: crate::api::input::profile::HumanProfile,
+    request: &DaemonRequest,
+    cap: Duration,
+) -> Result<DaemonResponse, String> {
+    use DaemonRequest::*;
+    let (page_id, frames) = match request {
+        Click { page_id, .. } | Scroll { page_id, .. } => (page_id, &[][..]),
+        ClickSelector {
+            page_id, frames, ..
+        }
+        | Hover {
+            page_id, frames, ..
+        }
+        | Fill {
+            page_id, frames, ..
+        }
+        | Type {
+            page_id, frames, ..
+        }
+        | Press {
+            page_id, frames, ..
+        } => (page_id, frames.as_slice()),
+        _ => unreachable!("input request"),
+    };
+    let _selectors = crate::api::selectors::SelectorScope::enter();
+    let end = Instant::now() + deadline::remaining(cap);
+    // Preserve the established frame bring-into-view path (R5).
+    if !frames.is_empty() {
+        match request {
+            ClickSelector { selector, .. } | Hover { selector, .. } | Fill { selector, .. } => {
+                inst.pointer_position(page_id, selector, frames, deadline::remaining(cap))?;
             }
-            | Scroll {
-                instance_id,
-                page_id,
-                ..
-            } => (instance_id, page_id, &[][..]),
-            ClickSelector {
-                instance_id,
-                page_id,
-                frames,
-                ..
-            }
-            | Hover {
-                instance_id,
-                page_id,
-                frames,
-                ..
-            }
-            | Fill {
-                instance_id,
-                page_id,
-                frames,
-                ..
-            }
-            | Type {
-                instance_id,
-                page_id,
-                frames,
-                ..
-            }
-            | Press {
-                instance_id,
-                page_id,
-                frames,
-                ..
-            } => (instance_id, page_id, frames.as_slice()),
-            _ => return None,
-        };
-        let log = self.download_log(instance_id);
-        let seq = log.as_ref().map(|l| l.snapshot().0);
-        let result = self.with_instance(instance_id, |inst, _| {
-            let Some(profile) = inst.human_profile.clone() else {
-                return Ok(None);
-            };
-            let _selectors = crate::api::selectors::SelectorScope::enter();
-            let end = Instant::now() + deadline::remaining(cap);
-            // Preserve the established frame bring-into-view path (R5).
-            if !frames.is_empty() {
-                match request {
-                    ClickSelector { selector, .. }
-                    | Hover { selector, .. }
-                    | Fill { selector, .. } => {
-                        inst.pointer_position(page_id, selector, frames, deadline::remaining(cap))?;
-                    }
-                    _ => {}
-                }
-            }
-            let sink = inst.human_sink(page_id, frames, deadline::remaining(cap))?;
-            match request {
-                Type { .. } | Press { .. } => {
-                    inst.focus_frame(page_id, frames, deadline::remaining(cap))?
-                }
-                Fill { .. } if !frames.is_empty() => {
-                    inst.resolve_frames_with_focus(page_id, frames, deadline::remaining(cap), true)
-                        .map_err(|e| scoped_error(frames, e))?;
-                }
-                _ => {}
-            }
-            let interval = interval::declared(inst.browser.move_interval_ms());
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-            let humanizer = inst
-                .humanizers
-                .entry(page_id.clone())
-                .or_insert_with(|| Humanizer::new(profile, interval, seed));
-            let result = run(humanizer, &sink, request, end).map(|mut value| {
-                if let Some(dialog) = sink.frame.pending_dialog() {
-                    value["dialog"] = json!(dialog);
-                }
-                value
-            });
-            Ok(Some(result))
-        });
-        match result {
-            Ok(None) => None,
-            Err(e) => Some(DaemonResponse::err(e)),
-            Ok(Some(Err(e))) => Some(failure(e, request)),
-            Ok(Some(Ok(mut data))) => {
-                if matches!(request, Click { .. } | ClickSelector { .. }) {
-                    if let (Some(log), Some(seq)) = (log, seq) {
-                        let mut downloads = log.since(seq);
-                        if !downloads.is_empty() {
-                            self.populate_download_pages(instance_id, &mut downloads);
-                            data["downloads"] = json!(downloads);
-                        }
-                    }
-                }
-                Some(DaemonResponse::ok(data))
-            }
+            _ => {}
         }
     }
+    let sink = inst.human_sink(page_id, frames, deadline::remaining(cap))?;
+    match request {
+        Type { .. } | Press { .. } => {
+            inst.focus_frame(page_id, frames, deadline::remaining(cap))?
+        }
+        Fill { .. } if !frames.is_empty() => {
+            inst.resolve_frames_with_focus(page_id, frames, deadline::remaining(cap), true)
+                .map_err(|e| scoped_error(frames, e))?;
+        }
+        _ => {}
+    }
+    let interval = interval::declared(inst.browser.move_interval_ms());
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let humanizer = inst
+        .humanizers
+        .entry(page_id.clone())
+        .or_insert_with(|| Humanizer::new(profile, interval, seed));
+    match run(humanizer, &sink, request, end) {
+        Ok(mut value) => {
+            if let Some(dialog) = sink.frame.pending_dialog() {
+                value["dialog"] = json!(dialog);
+            }
+            Ok(DaemonResponse::ok(value))
+        }
+        Err(error) => Ok(failure(error, request)),
+    }
 }
+
 fn run(
     h: &mut Humanizer,
     sink: &ScopedSink,

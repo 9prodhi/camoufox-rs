@@ -364,7 +364,11 @@ pub(crate) fn with_dialog(
 fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant) -> DaemonResponse {
     // Derive the duration once; instance-scoped locking lives in the manager.
     let timeout = Duration::from_secs(request.timeout_secs());
-    let _deadline = deadline::enter(received_at + timeout);
+    let _deadline = deadline::enter(
+        received_at
+            .checked_add(timeout)
+            .unwrap_or_else(|| received_at + Duration::from_secs(100 * 365 * 24 * 60 * 60)),
+    );
     match request {
         DaemonRequest::Ping => DaemonResponse::ok(json!({"instance_count": mgr.instance_count()})),
         DaemonRequest::List => DaemonResponse::ok(json!({"instances": mgr.list()})),
@@ -518,6 +522,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn extreme_request_timeout_does_not_panic() {
+        let request = DaemonRequest::Click {
+            instance_id: "missing".into(),
+            page_id: "p".into(),
+            x: 0,
+            y: 0,
+            timeout_secs: u64::MAX,
+        };
+        let response = dispatch(request, &InstanceManager::new(), Instant::now());
+        assert!(!response.ok);
+    }
     #[test]
     fn launch_success_formats_non_utf8_profile_without_panicking() {
         use std::os::unix::ffi::OsStringExt;

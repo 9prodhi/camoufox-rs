@@ -52,3 +52,24 @@ if output=$(GATE_REQUIRE_BROWSERS=1 bash "$root/scripts/gate" tier1 2>&1); then
     echo 'FAIL: required unavailable browser succeeded' >&2; exit 1
 fi
 printf 'PASS: fetch checksum rejection, tier checksum hard failure (optional/required), optional SKIP, required-browser failure\n'
+# Exercise the actual tier dispatcher with a verified fake cache and a cargo
+# recorder; every humanized regression target must be invoked by tier3.
+name="official-159-$(uname -m)"
+mkdir -p "$GATE_CACHE_DIR/$name/browser" "$tmp/bin"
+printf '#!/bin/sh\nexit 0\n' > "$GATE_CACHE_DIR/$name/browser/camoufox"
+chmod +x "$GATE_CACHE_DIR/$name/browser/camoufox"
+printf '%064d\n' 0 > "$GATE_CACHE_DIR/$name/verified-sha256"
+export GATE_TEST_CALLS="$tmp/cargo-calls"
+cat > "$tmp/bin/cargo" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GATE_TEST_CALLS"
+printf 'test result: ok. 1 passed; 0 failed\n'
+SH
+chmod +x "$tmp/bin/cargo"
+PATH="$tmp/bin:$PATH" bash "$root/scripts/gate" tier3 > "$tmp/tier3-output"
+for target in humanize_cli humanize_manager humanizer humanize_mouse humanize_keyboard humanize_wheel humanize_interval; do
+    if ! rg -q -- "--test $target( |$)" "$GATE_TEST_CALLS"; then
+        echo "FAIL: tier3 omitted $target" >&2; exit 1
+    fi
+done
+printf 'PASS: tier3 executes all humanized regression targets\n'

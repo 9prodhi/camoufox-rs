@@ -1917,3 +1917,15 @@ fn humanize_profile_without_feature_is_invalid_argument() {
         "this camoufox binary was built without the humanize feature"
     );
 }
+
+#[test]
+fn humanize_profile_with_removed_client_cwd_is_io_error() {
+    let out = run_in_removed_cwd(&["--json", "launch", "--humanize-profile", "profile.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["kind"], "io", "{value}");
+    assert!(value["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("io error: resolve humanize profile path: "));
+}

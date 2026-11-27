@@ -79,7 +79,8 @@ When executing JavaScript on a page, Camoufox supports two execution environment
 Juggler provisions an isolated JavaScript compartment for automation scripts:
 - It shares the underlying DOM tree with the web page.
 - Its JavaScript runtime globals (`window`, `Object.prototype`, functions) are completely isolated from page scripts.
-- Page scripts cannot detect automation helper functions or tamper with prototype methods to evade detection.
+- The humanized input lifecycle binding is registered explicitly in Camoufox's unnamed default world (`worldName: ""`), with a random name per page and an OS-random document token. Official v159 makes this world a sandbox; upstream Juggler uses the same name for its main world.
+- Helpers in this sandbox are absent from the page's globals. DOM changes and input events remain observable to page scripts; isolation does not make automation undetectable. Main-world evaluation via the script bridge is also observable.
 
 ### Main World and CSP Bypass
 When an automation script needs to interact directly with variables or libraries declared in the page's own scripts (e.g. inspecting a frontend framework store):

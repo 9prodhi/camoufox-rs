@@ -193,12 +193,13 @@ kind `invalid_argument` and message
 | JSON field | Meaning |
 | --- | --- |
 | `warnings` | Non-empty list of timing/cadence warnings. |
-| `pasted` | Non-empty list of unmappable character runs sent via `insert_text`. Mappable characters use keydown/keyup; newline and tab are Enter and Tab keys. |
+| `pasted` | Non-empty list of unmappable character runs sent via `insert_text`. Mappable characters use keydown/keyup; newline is Enter. `fill` inserts literal tabs via the reported paste path; `type` keeps Tab key events. |
 | `scroll_fallback` | Only `true`: programmatic scrolling was required. |
 | `humanize_compressed` | Only `true`: the planned timeline exceeded 0.8 × remaining budget and was uniformly compressed to fit. Rust field: `compressed`. |
 
 Empty lists and false flags are omitted, not emitted as `[]` or `false`.
 The deadline begins when the daemon receives the request. Wheel scrolling falls
+back immediately for horizontal-only or non-wheel clipping geometry; otherwise it falls
 back after three consecutive notches each making less than 1 px of progress, or
 when the wheel phase consumes half the remaining budget. Selectorless scrolling
 wheels until `scrollY` is unchanged for three notches or reaches the bottom,
@@ -214,7 +215,7 @@ interval is used. This feature does not make the official browser run at 500 Hz.
 
 A dialog, navigation or protocol error stops multi-step input; in-flight replies
 are awaited. CLI interruptions report `typed` or `path_completed` (fraction) and,
-for pointer progress, `last_point` (last acknowledged coordinates). Inspect
+for pointer progress, `last_point` (last acknowledged coordinates). Every fallback, cadence warning, pasted run, and compression decision accumulated before failure is retained in structured Rust error progress and daemon error data. A dialog during an unfinished fill reports `filled: false`, omits the requested `value`, and retains the dialog and progress; report-aware Rust entry points retain that information, while the legacy Rust fill wrapper returns an error. Document replacement reports `navigation`; removal of a scoped frame reports `frame_detached` with its frame selector. Inspect
 `HumanizeError` before retrying. No input continues into the new document.
 An action begun after a trusted `beforeunload` but before the new document commits
 can still act on the old document until commit, then stops with kind `navigation`
@@ -224,6 +225,8 @@ Selector clicks re-resolve and hit-test just before pressing, re-aim once if
 needed, then fail with kind `selector_not_found` and message
 `target moved or is covered: <selector>` if still blocked. Coordinate clicks
 press the exact requested pixel.
+
+Long `type` and `fill` requests send each mapped character as acknowledged keydown/keyup events (plus Shift events when needed). On official v159 each dispatch costs about 7.5 ms, so a simple character costs at least about 15 ms before human timing and document checks. At the default 30-second timeout, long text can stop with partial input. Planned timing above 80% of the remaining budget is uniformly compressed and reports `humanize_compressed: true`; compression cannot remove protocol round-trip cost. Increase the command's `--timeout` (for example, `--timeout 120`) to allow natural timing, or launch with `--no-humanize` for bulk text entry. Long mapped text never automatically switches to paste.
 
 **Known limitations:** a long humanized CLI action holds the instance and delays
 other commands on that instance, even on other pages (A4). Other instances are

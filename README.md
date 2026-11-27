@@ -88,10 +88,12 @@ patch. The first humanized move checks coalesced-event timestamps and warns if
 the measured interval differs from the declared interval by more than 1 ms.
 
 JSON action data may include `warnings` (strings), `pasted` (unmappable text
-runs inserted as text), `scroll_fallback: true` (programmatic scrolling was
+runs and literal tabs in `fill`, inserted as text), `scroll_fallback: true` (programmatic scrolling was
 needed), and `humanize_compressed: true` (timing compressed to fit the remaining
 request budget). These fields appear only when non-empty/true. Interrupted
 actions report progress such as `typed`, `path_completed` and `last_point`.
+
+Long `type` and `fill` requests send each mapped character as acknowledged keydown/keyup events (plus Shift events when needed). On official v159 each dispatch costs about 7.5 ms, so a simple character costs at least about 15 ms before human timing and document checks. At the default 30-second timeout, long text can stop with partial input. Planned timing above 80% of the remaining budget is uniformly compressed and reports `humanize_compressed: true`; compression cannot remove protocol round-trip cost. Increase the command's `--timeout` (for example, `--timeout 120`) to allow natural timing, or launch with `--no-humanize` for bulk text entry. Long mapped text never automatically switches to paste.
 
 A long humanized action holds the instance: other commands on that instance,
 even for another page, wait until it returns (A4). Other instances are unaffected.

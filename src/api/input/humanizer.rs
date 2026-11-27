@@ -41,7 +41,7 @@ impl std::fmt::Display for Interruption {
     }
 }
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct ActionReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -82,6 +82,7 @@ impl From<ProtocolError> for HumanizeError {
             ProtocolErrorKind::DialogOpened
             | ProtocolErrorKind::Timeout
             | ProtocolErrorKind::FrameDetached
+            | ProtocolErrorKind::NavigationInterrupted
             | ProtocolErrorKind::Closed
             | ProtocolErrorKind::Crashed
             | ProtocolErrorKind::NavigationBecameDownload => {
@@ -92,17 +93,112 @@ impl From<ProtocolError> for HumanizeError {
     }
 }
 impl HumanizeError {
+    /// Retain every acknowledged fallback and timing decision on failure.
+    pub(crate) fn with_report(self, report: &ActionReport) -> Self {
+        let mut error = match self {
+            Self::Covered(reason) => Self::Stopped {
+                reason,
+                progress: json!({"kind":"selector_not_found"}),
+            },
+            Self::Timeout => Self::Stopped {
+                reason: "timeout: humanized input deadline exceeded".into(),
+                progress: json!({"kind":"timeout"}),
+            },
+            Self::Protocol(mut error) => {
+                let progress = error
+                    .data
+                    .take()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                Self::interrupted(Interruption::Protocol(Box::new(error)), progress)
+            }
+            other => other,
+        };
+        let merge = |progress: &mut Value| {
+            let Some(fields) = progress.as_object_mut() else {
+                return;
+            };
+            let Value::Object(extra) = serde_json::to_value(report).expect("action report") else {
+                return;
+            };
+            for (key, value) in extra {
+                match fields.get_mut(&key) {
+                    Some(Value::Array(values)) => {
+                        if let Value::Array(incoming) = value {
+                            for item in incoming {
+                                if key != "warnings" || !values.contains(&item) {
+                                    values.push(item);
+                                }
+                            }
+                        }
+                    }
+                    Some(Value::Bool(current)) => *current |= value.as_bool().unwrap_or(false),
+                    _ => {
+                        fields.insert(key, value);
+                    }
+                }
+            }
+        };
+        match &mut error {
+            Self::Stopped { progress, .. } => merge(progress),
+            Self::Dialog(error) => {
+                let mut metadata = error
+                    .data
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or_else(|| json!({}));
+                if !metadata["progress"].is_object() {
+                    metadata["progress"] = json!({});
+                }
+                merge(&mut metadata["progress"]);
+                error.data = Some(metadata.to_string());
+            }
+            _ => {}
+        }
+        error
+    }
     fn interrupted(kind: Interruption, mut progress: Value) -> Self {
+        if let Interruption::Protocol(error) = &kind {
+            if error.kind != ProtocolErrorKind::DialogOpened {
+                if let Some(Value::Object(metadata)) = error
+                    .data
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                {
+                    for (key, value) in metadata {
+                        progress
+                            .as_object_mut()
+                            .expect("progress object")
+                            .entry(key)
+                            .or_insert(value);
+                    }
+                }
+            }
+        }
         let reason = match &kind {
             Interruption::Protocol(error) => error.message.clone(),
             Interruption::Deadline => kind.to_string(),
         };
         match kind {
             Interruption::Protocol(mut error) if error.kind == ProtocolErrorKind::DialogOpened => {
-                let dialog = error
+                let metadata = error
                     .data
                     .as_deref()
-                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null);
+                let dialog = if let Some(dialog) = metadata.get("dialog") {
+                    if let Some(fields) = metadata.as_object() {
+                        for (key, value) in fields {
+                            if key != "dialog" {
+                                progress[key] = value.clone();
+                            }
+                        }
+                    }
+                    dialog.clone()
+                } else {
+                    metadata
+                };
                 error.data = Some(json!({"dialog":dialog,"progress":progress}).to_string());
                 Self::Dialog(*error)
             }
@@ -112,7 +208,8 @@ impl HumanizeError {
                     Interruption::Protocol(e) => match e.kind {
                         ProtocolErrorKind::Timeout => "timeout",
                         ProtocolErrorKind::Closed | ProtocolErrorKind::Crashed => "page_closed",
-                        ProtocolErrorKind::FrameDetached
+                        ProtocolErrorKind::FrameDetached => "frame_detached",
+                        ProtocolErrorKind::NavigationInterrupted
                         | ProtocolErrorKind::NavigationBecameDownload => "navigation",
                         _ => "other",
                     },
@@ -129,8 +226,13 @@ impl From<MouseError> for HumanizeError {
                 kind,
                 progress,
                 last,
+                compressed,
                 ..
-            } => Self::interrupted(kind, json!({"path_completed":progress,"last_point":last})),
+            } => Self::interrupted(kind, json!({"path_completed":progress,"last_point":last}))
+                .with_report(&ActionReport {
+                    compressed,
+                    ..Default::default()
+                }),
             MouseError::Covered(s) => Self::Covered(s),
             MouseError::Protocol(e) => e.into(),
             MouseError::Invalid(s) => Self::Protocol(ProtocolError::response_msg("humanize", s)),
@@ -182,7 +284,12 @@ impl Humanizer {
         })?;
         self.warning_pending = self.first_action && self.interval.ms == 8.0;
         self.first_action = false;
-        let token = format!("{:016x}", self.next_seed());
+        let sink = match sink.bind_action()? {
+            Some(bound) => ActionSink::Bound(bound),
+            None => ActionSink::Borrowed(sink),
+        };
+        let token = super::document::random_hex()?;
+        let binding = sink.document_binding(budget(deadline)?)?;
         let expr = format!(
             "(() => {{
                 const key = Symbol.for('camoufox.humanize.document');
@@ -193,7 +300,7 @@ impl Humanizer {
                     const unloading = event => {{
                         if (event.isTrusted) {{
                             state.unloading = true;
-                            globalThis.__camoufoxHumanizeDocumentUnloading?.(state.token);
+                            globalThis[{}]?.(state.token);
                         }}
                     }};
                     window.addEventListener('beforeunload', unloading, true);
@@ -203,12 +310,12 @@ impl Humanizer {
                 state.unloading = false;
                 return state.token;
             }})()",
-            json!(token)
+            json!(token), json!(binding.unwrap_or_default())
         );
         let document = value(sink.evaluate(&expr, budget(deadline)?)?)?;
         if document.is_null() {
             return Err(ProtocolError::new(
-                ProtocolErrorKind::FrameDetached,
+                ProtocolErrorKind::NavigationInterrupted,
                 Some("humanize".into()),
                 "navigation interrupted humanized input",
             )
@@ -281,6 +388,22 @@ impl Humanizer {
         }
         Ok(())
     }
+    fn scroll_with_sink<S: InputSink>(
+        &mut self,
+        sink: &S,
+        goal: &ScrollGoal,
+        deadline: Instant,
+        report: &mut ActionReport,
+    ) -> Result<(), HumanizeError> {
+        if let Some(region) = wheel::scroll_region(sink, goal, deadline)? {
+            let aim = (region.x + region.w / 2.0, region.y + region.h / 2.0);
+            self.approach(sink, aim, &region, deadline, report)?;
+        }
+        let seed = self.next_seed();
+        report.scroll_fallback |=
+            wheel::scroll(sink, self.position(), goal, &self.profile, deadline, seed)?.fallback;
+        Ok(())
+    }
     pub fn hover<S: InputSink>(
         &mut self,
         sink: &S,
@@ -308,8 +431,14 @@ impl Humanizer {
         deadline: Instant,
         click: bool,
     ) -> Result<ActionReport, HumanizeError> {
-        let mut report =
-            self.pointer_action(sink, Some(selector), target, deadline, click, false)?;
+        let mut report = self
+            .pointer_action(sink, Some(selector), target, deadline, click, false)
+            .map_err(|e| {
+                e.with_report(&ActionReport {
+                    scroll_fallback: true,
+                    ..Default::default()
+                })
+            })?;
         report.scroll_fallback = true;
         Ok(report)
     }
@@ -323,25 +452,36 @@ impl Humanizer {
         wheel: bool,
     ) -> Result<ActionReport, HumanizeError> {
         let mut completed = 0.0;
-        let result = (|| {
+        let mut report = ActionReport::default();
+        let result: Result<_, HumanizeError> = (|| {
             let guarded = self.begin(sink, deadline)?;
-            let mut report = self.report();
+            report.merge(self.report());
             if let Some(sel) = selector {
                 if wheel {
-                    let seed = self.next_seed();
-                    report.scroll_fallback = wheel::scroll(
+                    self.scroll_with_sink(
                         &guarded,
-                        self.position(),
                         &ScrollGoal::IntoView {
                             selector: sel.into(),
                         },
-                        &self.profile,
                         deadline,
-                        seed,
-                    )?
-                    .fallback;
+                        &mut report,
+                    )?;
                 }
                 target = rect(&guarded, sel, deadline)?;
+            }
+            if selector.is_none() {
+                if let Some(viewport) = guarded.viewport(budget(deadline)?)? {
+                    if target.x < 0.0
+                        || target.y < 0.0
+                        || target.x >= viewport.width
+                        || target.y >= viewport.height
+                    {
+                        return Err(HumanizeError::Protocol(ProtocolError::response_msg(
+                            "humanize",
+                            "invalid argument: coordinate outside the viewport",
+                        )));
+                    }
+                }
             }
             let aim = selector.map_or((target.x, target.y), |_| {
                 mouse::aim_point(&target, self.next_seed())
@@ -349,7 +489,7 @@ impl Humanizer {
             self.approach(&guarded, aim, &target, deadline, &mut report)?;
             completed = 1.0;
             if !click {
-                return Ok(report);
+                return Ok(());
             }
             let mut rng = SeededRng::new(self.next_seed());
             let settle = self
@@ -392,9 +532,18 @@ impl Humanizer {
                 .map_err(|error| {
                     pointer_progress(HumanizeError::from(error), 1.0, self.position(), true)
                 })?;
-            Ok(report)
+            Ok(())
         })();
-        result.map_err(|error| pointer_progress(error, completed, self.position(), false))
+        report.merge(self.report());
+        match result {
+            Ok(()) => Ok(report),
+            Err(error) => Err(pointer_progress(
+                error.with_report(&report),
+                completed,
+                self.position(),
+                false,
+            )),
+        }
     }
 
     /// Focus and clear a field before typing, under one document guard.
@@ -407,34 +556,39 @@ impl Humanizer {
         deadline: Instant,
         frame_fallback: bool,
     ) -> Result<(String, ActionReport), HumanizeError> {
-        let guarded = self.begin(sink, deadline)?;
-        let mut report = self.report();
-        if frame_fallback {
-            report.scroll_fallback = true;
-        } else {
-            let seed = self.next_seed();
-            report.scroll_fallback = wheel::scroll(
-                &guarded,
-                self.position(),
-                &ScrollGoal::IntoView {
-                    selector: selector.into(),
-                },
-                &self.profile,
-                deadline,
-                seed,
-            )?
-            .fallback;
+        let mut report = ActionReport {
+            scroll_fallback: frame_fallback,
+            ..Default::default()
+        };
+        let result: Result<_, HumanizeError> = (|| {
+            let guarded = self.begin(sink, deadline)?;
+            report.merge(self.report());
+            if !frame_fallback {
+                self.scroll_with_sink(
+                    &guarded,
+                    &ScrollGoal::IntoView {
+                        selector: selector.into(),
+                    },
+                    deadline,
+                    &mut report,
+                )?;
+            }
+            let q = crate::api::selectors::js_query(selector);
+            let expr=format!("(() => {{const el={q};if(!el)return null;el.focus();if('value' in el){{el.value='';el.dispatchEvent(new Event('input',{{bubbles:true}}));}}else if(el.isContentEditable){{el.textContent='';}}return el.tagName.toLowerCase();}})()");
+            let tag = value(guarded.evaluate(&expr, budget(deadline)?)?)?
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    HumanizeError::Covered(format!("target moved or is covered: {selector}"))
+                })?;
+            report.merge(self.type_with_sink(&guarded, text, deadline, true)?);
+            Ok(tag)
+        })();
+        report.merge(self.report());
+        match result {
+            Ok(tag) => Ok((tag, report)),
+            Err(error) => Err(error.with_report(&report)),
         }
-        let q = crate::api::selectors::js_query(selector);
-        let expr=format!("(() => {{const el={q};if(!el)return null;el.focus();if('value' in el){{el.value='';el.dispatchEvent(new Event('input',{{bubbles:true}}));}}else if(el.isContentEditable){{el.textContent='';}}return el.tagName.toLowerCase();}})()");
-        let tag = value(guarded.evaluate(&expr, budget(deadline)?)?)?
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                HumanizeError::Covered(format!("target moved or is covered: {selector}"))
-            })?;
-        report.merge(self.type_with_sink(&guarded, text, deadline)?);
-        Ok((tag, report))
     }
     pub fn type_text<S: InputSink>(
         &mut self,
@@ -442,17 +596,21 @@ impl Humanizer {
         text: &str,
         deadline: Instant,
     ) -> Result<ActionReport, HumanizeError> {
-        let guarded = self.begin(sink, deadline)?;
-        self.type_with_sink(&guarded, text, deadline)
+        let result: Result<_, HumanizeError> = (|| {
+            let guarded = self.begin(sink, deadline)?;
+            self.type_with_sink(&guarded, text, deadline, false)
+        })();
+        result.map_err(|e| e.with_report(&self.report()))
     }
     fn type_with_sink<S: InputSink>(
         &mut self,
         sink: &S,
         text: &str,
         deadline: Instant,
+        literal_tabs: bool,
     ) -> Result<ActionReport, HumanizeError> {
         let seed = self.next_seed();
-        match keyboard::type_text(sink, text, &self.profile, deadline, seed) {
+        match keyboard::type_text_mode(sink, text, &self.profile, deadline, seed, literal_tabs) {
             Ok(outcome) => Ok(ActionReport {
                 pasted: outcome.pasted,
                 compressed: outcome.compressed,
@@ -462,13 +620,19 @@ impl Humanizer {
                 kind,
                 typed,
                 pasted,
+                compressed,
                 ..
             }) => {
                 let mut progress = json!({"typed":typed});
                 if !pasted.is_empty() {
                     progress["pasted"] = json!(pasted);
                 }
-                Err(HumanizeError::interrupted(kind, progress))
+                Err(
+                    HumanizeError::interrupted(kind, progress).with_report(&ActionReport {
+                        compressed,
+                        ..self.report()
+                    }),
+                )
             }
             Err(keyboard::TypeError::Protocol(e)) => Err(e.into()),
         }
@@ -479,21 +643,28 @@ impl Humanizer {
         key: &str,
         deadline: Instant,
     ) -> Result<ActionReport, HumanizeError> {
-        let guarded = self.begin(sink, deadline)?;
-        let descriptor = keys::key_descriptor(key)
-            .map_err(|s| HumanizeError::Protocol(ProtocolError::response_msg("press", s)))?;
-        // A named press never wraps the key in Shift and remains one down/up.
-        let mut plain = descriptor.clone();
-        plain.shift = false;
-        let seed = self.next_seed();
-        let mut events =
-            keyboard::plan_typing(&[keyboard::Run::Keys(vec![plain])], &self.profile, seed);
-        let compressed = pacing::compress(&mut events, budget(deadline)?.as_secs_f64() * 1000.);
-        pacing::run_paced(&guarded, &SystemClock, &events, deadline).map_err(stop_error)?;
-        Ok(ActionReport {
-            compressed,
-            ..self.report()
-        })
+        let mut report = ActionReport::default();
+        let result: Result<_, HumanizeError> = (|| {
+            let guarded = self.begin(sink, deadline)?;
+            report.merge(self.report());
+            let descriptor = keys::key_descriptor(key)
+                .map_err(|s| HumanizeError::Protocol(ProtocolError::response_msg("press", s)))?;
+            // A named press never wraps the key in Shift and remains one down/up.
+            let mut plain = descriptor.clone();
+            plain.shift = false;
+            let seed = self.next_seed();
+            let mut events =
+                keyboard::plan_typing(&[keyboard::Run::Keys(vec![plain])], &self.profile, seed);
+            report.compressed |=
+                pacing::compress(&mut events, budget(deadline)?.as_secs_f64() * 1000.);
+            pacing::run_paced(&guarded, &SystemClock, &events, deadline).map_err(stop_error)?;
+            Ok(())
+        })();
+        report.merge(self.report());
+        match result {
+            Ok(()) => Ok(report),
+            Err(error) => Err(error.with_report(&report)),
+        }
     }
     pub fn scroll<S: InputSink>(
         &mut self,
@@ -501,20 +672,17 @@ impl Humanizer {
         goal: &ScrollGoal,
         deadline: Instant,
     ) -> Result<ActionReport, HumanizeError> {
-        let guarded = self.begin(sink, deadline)?;
-        let seed = self.next_seed();
-        let result = wheel::scroll(
-            &guarded,
-            self.position(),
-            goal,
-            &self.profile,
-            deadline,
-            seed,
-        )?;
-        Ok(ActionReport {
-            scroll_fallback: result.fallback,
-            ..self.report()
-        })
+        let mut report = ActionReport::default();
+        let result: Result<_, HumanizeError> = (|| {
+            let guarded = self.begin(sink, deadline)?;
+            report.merge(self.report());
+            self.scroll_with_sink(&guarded, goal, deadline, &mut report)
+        })();
+        report.merge(self.report());
+        match result {
+            Ok(()) => Ok(report),
+            Err(error) => Err(error.with_report(&report)),
+        }
     }
 }
 fn pointer_progress(
@@ -596,8 +764,21 @@ fn rect<S: InputSink>(
         .map_err(HumanizeError::from)
 }
 /// Per-event guard: a new document can keep acknowledging dispatches successfully.
+enum ActionSink<'a, S> {
+    Borrowed(&'a S),
+    Bound(Box<dyn InputSink + 'a>),
+}
+impl<'a, S: InputSink + 'a> std::ops::Deref for ActionSink<'a, S> {
+    type Target = dyn InputSink + 'a;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(s) => *s,
+            Self::Bound(s) => s.as_ref(),
+        }
+    }
+}
 struct GuardedSink<'a, S> {
-    sink: &'a S,
+    sink: ActionSink<'a, S>,
     document: Value,
     watch: Option<super::document::DocumentWatch>,
     viewport: std::cell::OnceCell<Option<mouse::Viewport>>,
@@ -624,7 +805,7 @@ impl<S: InputSink> GuardedSink<'_, S> {
         };
         if value(raw)? != self.document {
             return Err(ProtocolError::new(
-                ProtocolErrorKind::FrameDetached,
+                ProtocolErrorKind::NavigationInterrupted,
                 Some("humanize".into()),
                 "navigation interrupted humanized input",
             ));

@@ -61,6 +61,11 @@ fn manager_click_selector_respects_default_and_env_zero() {
             }
             let output = child.output().unwrap();
             assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "filtered manager subprocess ran no test: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(
                 output.status.success(),
                 "humanize={on}: {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
@@ -181,4 +186,62 @@ fn manager_click_selector_respects_default_and_env_zero() {
         .unwrap();
     assert!(read("window.scrollY").as_f64().unwrap() > 0.0);
     assert_eq!(read("window.wheels").as_u64().unwrap() > 0, on);
+}
+
+#[test]
+#[ignore]
+fn incomplete_fill_and_frame_detachment_preserve_structured_rust_results() {
+    use camoufox::cli::error_kind::ErrorKind;
+    let fixture = Fixture::new();
+    let mut manager = InstanceManager::new();
+    let (id, _, _) = manager.launch(None, None).unwrap();
+    let managed = Managed { manager, id };
+    let page = managed.manager.new_page(&managed.id).unwrap();
+    let budget = Duration::from_secs(10);
+    managed
+        .manager
+        .navigate(
+            &managed.id,
+            &page,
+            &format!("http://{}/", fixture.server.server_addr()),
+            budget,
+            Some("load"),
+        )
+        .unwrap();
+    let eval = |expr: &str| {
+        managed
+            .manager
+            .evaluate_main_world(&managed.id, &page, expr, budget)
+            .unwrap()
+    };
+    eval("i.value='old';i.addEventListener('input',()=>alert('clear stopped'),{once:true})");
+    let result = managed
+        .manager
+        .fill_with_outcome(&managed.id, &page, "#i", "new", &[], budget)
+        .unwrap();
+    assert_eq!(result.data["filled"], false);
+    assert!(result.data.get("value").is_none());
+    assert_eq!(result.outcome.dialog.unwrap().message, "clear stopped");
+    managed
+        .manager
+        .dialog(&managed.id, &page, true, None)
+        .unwrap();
+    eval("i.addEventListener('input',()=>alert('clear stopped'),{once:true})");
+    let error = managed
+        .manager
+        .fill(&managed.id, &page, "#i", "new", &[], budget)
+        .unwrap_err();
+    assert!(error.contains("clear stopped"));
+    managed
+        .manager
+        .dialog(&managed.id, &page, true, None)
+        .unwrap();
+    eval("document.body.innerHTML='<iframe id=f></iframe>';f.contentDocument.body.innerHTML='<input id=t>';f.contentDocument.querySelector('#t').addEventListener('keydown',()=>f.remove())");
+    let error = managed
+        .manager
+        .fill_with_outcome(&managed.id, &page, "#t", "abc", &["#f".into()], budget)
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::FrameDetached, "{error:?}");
+    assert!(error.message.contains("--frame #f"), "{error:?}");
+    assert_eq!(error.progress.unwrap()["scroll_fallback"], true);
 }

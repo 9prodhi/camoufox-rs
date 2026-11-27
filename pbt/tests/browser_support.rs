@@ -14,13 +14,48 @@ use std::time::{Duration, Instant};
 
 pub const BUDGET: Duration = Duration::from_secs(30);
 
+struct LaunchGuard {
+    child: Option<std::process::Child>,
+    profile: Option<std::path::PathBuf>,
+    stop: Arc<AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LaunchGuard {
+    fn new(child: std::process::Child, profile: std::path::PathBuf) -> Self {
+        Self {
+            child: Some(child),
+            profile: Some(profile),
+            stop: Arc::new(AtomicBool::new(false)),
+            server: None,
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+        if let Some(profile) = self.profile.take() {
+            let _ = std::fs::remove_dir_all(profile);
+        }
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 pub struct Fixture {
     pub frame: MainFrame,
     browser: Option<Browser>,
-    child: std::process::Child,
-    profile: std::path::PathBuf,
-    stop: Arc<AtomicBool>,
-    server: Option<std::thread::JoinHandle<()>>,
+    guard: LaunchGuard,
 }
 
 impl Fixture {
@@ -40,8 +75,13 @@ impl Fixture {
             headless: true,
             ..Default::default()
         };
-        let mut launched = camoufox::process::unix::spawn(&config).unwrap();
-        camoufox::process::readiness::wait_for_ready(&mut launched.child, config.timeout).unwrap();
+        let launched = camoufox::process::unix::spawn(&config).unwrap();
+        let mut guard = LaunchGuard::new(launched.child, profile);
+        camoufox::process::readiness::wait_for_ready(
+            guard.child.as_mut().unwrap(),
+            config.timeout,
+        )
+        .unwrap();
         let connection = Connection::new(Box::new(PipeTransport::new(
             launched.command_pipe,
             launched.response_pipe,
@@ -60,13 +100,15 @@ impl Fixture {
         let frame = context.new_main_frame().unwrap();
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.server_addr().to_ip().unwrap());
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let server = std::thread::spawn(move || {
+        let stopped = guard.stop.clone();
+        guard.server = Some(std::thread::spawn(move || {
             while !stopped.load(Ordering::Relaxed) {
-                if let Some(request) = server.recv_timeout(Duration::from_millis(100)).unwrap() {
-                    let _ = request.respond(
-                        tiny_http::Response::from_string(include_str!("../fixtures/recorder.html"))
+                match server.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Some(request)) => {
+                        let _ = request.respond(
+                            tiny_http::Response::from_string(include_str!(
+                                "../fixtures/recorder.html"
+                            ))
                             .with_header(
                                 tiny_http::Header::from_bytes(
                                     "Content-Type",
@@ -74,17 +116,17 @@ impl Fixture {
                                 )
                                 .unwrap(),
                             ),
-                    );
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
                 }
             }
-        });
+        }));
         let fixture = Self {
             frame,
             browser: Some(browser),
-            child: launched.child,
-            profile,
-            stop,
-            server: Some(server),
+            guard,
         };
         fixture
             .frame
@@ -133,13 +175,7 @@ impl Drop for Fixture {
         if let Some(browser) = self.browser.take() {
             let _ = browser.close();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(server) = self.server.take() {
-            let _ = server.join();
-        }
-        let _ = std::fs::remove_dir_all(&self.profile);
+        self.guard.cleanup();
     }
 }
 

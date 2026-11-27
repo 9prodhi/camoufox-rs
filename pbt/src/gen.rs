@@ -44,6 +44,11 @@ impl MoveTask {
     }
 }
 
+/// R45 eligibility for the per-move gap-grid property (not the pooled bar).
+pub fn gap_move_eligible(t: &MoveTask) -> bool {
+    t.distance() >= 200.0
+}
+
 /// Use the task's smaller target dimension with the default trajectory settings.
 pub fn cfg_for(t: &MoveTask) -> SdConfig {
     SdConfig {

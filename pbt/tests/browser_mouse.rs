@@ -2,7 +2,7 @@
 mod browser_support;
 use browser_support::{deadline, Fixture};
 use camoufox::api::input::mouse::TargetBox;
-use camoufox_pbt::gen::{move_task, MoveTask, VIEWPORT};
+use camoufox_pbt::gen::{gap_move_eligible, move_task, MoveTask, VIEWPORT};
 use ephyra::{BoxGen, Gen, GenExt};
 use serde_json::Value;
 
@@ -124,6 +124,19 @@ fn prop_no_jump(t: MoveTask) {
         .windows(2)
         .map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1))
         .collect();
+    let distance = t.distance();
+    assert!(
+        steps.len() >= 3,
+        "prop_no_jump requires at least 3 recorded pointer steps, got {} for distance {distance} px",
+        steps.len()
+    );
+    if distance >= 100.0 {
+        assert!(
+            steps.len() >= 10,
+            "prop_no_jump requires at least 10 recorded pointer steps for distance >= 100 px, got {} for distance {distance} px",
+            steps.len()
+        );
+    }
     for (i, &s) in steps.iter().enumerate() {
         let before = i.checked_sub(1).map_or(0.0, |j| steps[j]);
         let after = steps.get(i + 1).copied().unwrap_or(0.0);
@@ -139,6 +152,11 @@ fn prop_no_jump(t: MoveTask) {
 fn prop_batching_bound(t: MoveTask) {
     let (events, interval) = run(t, false, false);
     let frames = moves(&events);
+    assert!(
+        frames.len() >= 3,
+        "prop_batching_bound requires at least 3 recorded pointermove frames, got {}",
+        frames.len()
+    );
     let bound = (16.7 / interval).ceil() as u64 + 1;
     for frame in frames.iter().skip(1).take(frames.len().saturating_sub(2)) {
         assert!(
@@ -148,13 +166,23 @@ fn prop_batching_bound(t: MoveTask) {
     }
 }
 
-// R35 Phase 1: official v159's ms-granular browser move gate has residual
-// jitter even without navigation guarding. R37 measures gaps <= 2 intervals:
-// post-pause delivery uses the refresh tick rather than the interval clock.
-// At least 20 eligible gaps are required; at least 90% must be on-grid.
-#[ephyra::test(gen = viewport_task(), tests = 25)]
-#[ignore]
-fn prop_gap_multiples(t: MoveTask) {
+#[derive(Debug)]
+struct GapGrid {
+    on_grid: usize,
+    total: usize,
+    interval: f64,
+    excluded: Vec<f64>,
+    stamps: Vec<f64>,
+}
+
+impl GapGrid {
+    fn fraction(&self) -> f64 {
+        self.on_grid as f64 / self.total as f64
+    }
+}
+
+// Shared first-move setup and R37 eligibility for both Phase 1 bars.
+fn measure_gap_grid(t: MoveTask) -> GapGrid {
     let (events, interval) = run(t, false, false);
     let frames = moves(&events);
     let stamps: Vec<_> = frames
@@ -169,10 +197,6 @@ fn prop_gap_multiples(t: MoveTask) {
         .map(|pair| pair[1] - pair[0])
         .partition(|gap| *gap <= 2.0 * interval);
     let total = eligible.len();
-    assert!(
-        total >= 20,
-        "R37 vacuous timing case: only {total} interior gaps <= 2 * interval, required >= 20; interval {interval}, excluded post-pause gaps {excluded:?}, stamps {stamps:?}"
-    );
     let on_grid = eligible
         .iter()
         .filter(|gap| {
@@ -180,10 +204,62 @@ fn prop_gap_multiples(t: MoveTask) {
             multiple >= 1.0 && (**gap - multiple * interval).abs() <= 1.0
         })
         .count();
+    GapGrid {
+        on_grid,
+        total,
+        interval,
+        excluded,
+        stamps,
+    }
+}
+
+// U1/R38: clustered browser jitter needs a loose per-move gross-regression
+// guard, paired with a tighter pooled bar. R37 gap eligibility is unchanged.
+// R45 filters generated moves (and shrink candidates), never skips in-body.
+#[ephyra::test(gen = viewport_task().filter("distance >= 200 px", gap_move_eligible), tests = 25)]
+#[ignore]
+fn prop_gap_multiples(t: MoveTask) {
+    let grid = measure_gap_grid(t);
+    assert!(
+        grid.total >= 20,
+        "R37 vacuous timing case (unexpected after R45 >= 200 px generator filter): only {} interior gaps <= 2 * interval, required >= 20; interval {}, excluded post-pause gaps {:?}, stamps {:?}",
+        grid.total, grid.interval, grid.excluded, grid.stamps
+    );
+    let fraction = grid.fraction();
+    assert!(
+        fraction >= 0.80,
+        "R38 on-grid fraction {fraction:.4} ({}/{}), required >= 0.80; interval {}, excluded post-pause gaps {:?}, stamps {:?}",
+        grid.on_grid, grid.total, grid.interval, grid.excluded, grid.stamps
+    );
+}
+
+#[test]
+#[ignore]
+#[cfg(feature = "browser")]
+fn gap_grid_aggregate() {
+    let generator = viewport_task();
+    let mut on_grid = 0;
+    let mut total = 0;
+    let mut fractions = Vec::new();
+    for i in 0..25 {
+        // Fixed independent source seeds and sizes: reproducible inputs, not
+        // selected in response to measured browser timing.
+        let mut source = ephyra::Source::new(0x5238_0000 + i as u64, i * 100 / 24);
+        let task = source.draw(&generator);
+        let grid = measure_gap_grid(task);
+        on_grid += grid.on_grid;
+        total += grid.total;
+        fractions.push(format!(
+            "move {i}: {:.4} ({}/{})",
+            grid.fraction(),
+            grid.on_grid,
+            grid.total
+        ));
+    }
     let fraction = on_grid as f64 / total as f64;
     assert!(
-        fraction >= 0.90,
-        "R35/R37 on-grid fraction {fraction:.4} ({on_grid}/{total}), required >= 0.90; interval {interval}, excluded post-pause gaps {excluded:?}, stamps {stamps:?}"
+        fraction >= 0.95,
+        "R38 pooled on-grid fraction {fraction:.4} ({on_grid}/{total}), required >= 0.95; per-move fractions: {fractions:?}"
     );
 }
 

@@ -20,15 +20,24 @@ fn prop_wheel_before_scroll(offset: u32) {
         )
         .unwrap();
     let events = f.events();
-    let wheel = events.iter().position(|e| e["type"] == "wheel");
-    let scroll = events.iter().position(|e| e["type"] == "scroll");
-    if !report.scroll_fallback {
+    let in_view = || {
+        f.eval("(() => { const r = document.querySelector('#target').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()")
+    };
+    if report.scroll_fallback {
+        assert_eq!(
+            in_view(),
+            true,
+            "scroll_fallback did not leave target in view: {events:?}"
+        );
+    } else {
+        let wheel = events.iter().position(|e| e["type"] == "wheel");
+        let scroll = events.iter().position(|e| e["type"] == "scroll");
         assert!(
             wheel.is_some() && scroll.is_some() && wheel < scroll,
             "{events:?}"
         );
+        // The recorder retains deltaMode/deltaY for diagnosis. Gecko may expose
+        // line-mode DOM deltas; the 100px notch contract is a protocol input value.
+        assert_eq!(in_view(), true);
     }
-    // The recorder retains deltaMode/deltaY for diagnosis. Gecko may expose
-    // line-mode DOM deltas; the 100px notch contract is a protocol input value.
-    assert_eq!(f.eval("(() => { const r = document.querySelector('#target').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()"), true);
 }

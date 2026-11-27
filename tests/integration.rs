@@ -1821,7 +1821,19 @@ fn manual_dialogs_can_be_resolved() {
             .click_selector(&instance, &page, selector, &[], timeout)
             .unwrap();
         assert_eq!(outcome.dialog.unwrap().kind, kind);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // humanized: paced clicks allow the action budget plus the 250 ms held-button cleanup grace.
+        let click_limit = if cfg!(feature = "humanize")
+            && std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref() != Some("0")
+        {
+            timeout + Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < click_limit,
+            "{selector} dialog click took {elapsed:?}, limit {click_limit:?}"
+        );
         assert!(manager
             .text(&instance, &page, None, &[], timeout)
             .unwrap_err()

@@ -148,9 +148,46 @@ fn prop_batching_bound(t: MoveTask) {
     }
 }
 
+// R35 Phase 1: official v159's ms-granular browser move gate has residual
+// jitter even without navigation guarding. At least 90% must be on-grid.
 #[ephyra::test(gen = viewport_task(), tests = 25)]
 #[ignore]
 fn prop_gap_multiples(t: MoveTask) {
+    let (events, interval) = run(t, false, false);
+    let frames = moves(&events);
+    let stamps: Vec<_> = frames
+        .iter()
+        .skip(1)
+        .take(frames.len().saturating_sub(2))
+        .flat_map(|e| e["coalesced"].as_array().unwrap())
+        .map(|p| p["timeStamp"].as_f64().unwrap())
+        .collect();
+    let total = stamps.len().saturating_sub(1);
+    let on_grid = stamps
+        .windows(2)
+        .filter(|pair| {
+            let gap = pair[1] - pair[0];
+            let multiple = (gap / interval).round();
+            multiple >= 1.0 && (gap - multiple * interval).abs() <= 1.0
+        })
+        .count();
+    // As with the strict rule, a move with no interior gaps has no violations.
+    let fraction = if total == 0 {
+        1.0
+    } else {
+        on_grid as f64 / total as f64
+    };
+    assert!(
+        fraction >= 0.90,
+        "R35 on-grid fraction {fraction:.4} ({on_grid}/{total}), required >= 0.90; interval {interval}, stamps {stamps:?}"
+    );
+}
+
+/// Phase 2 target (R35 / F-8): every interior gap lies on the interval grid.
+/// Official v159 still has browser-side jitter; not a Phase 1 acceptance bar.
+#[ephyra::test(gen = viewport_task(), tests = 25)]
+#[ignore = "Phase 2 target: strict interval clock; official v159 has residual gap jitter (F-8)"]
+fn prop_gap_multiples_strict(t: MoveTask) {
     let (events, interval) = run(t, false, false);
     let frames = moves(&events);
     let stamps: Vec<_> = frames

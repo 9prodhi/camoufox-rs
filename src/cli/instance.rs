@@ -347,6 +347,8 @@ impl HumanizeChoice {
 }
 #[cfg(feature = "humanize")]
 mod humanized;
+mod interaction;
+pub use interaction::{InteractionError, InteractionReport, InteractionResult};
 
 impl LaunchOptions {
     /// Browser-context options derived from the launch flags.
@@ -371,6 +373,9 @@ pub struct InteractionOutcome {
     /// Dialog opened by the interaction, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog: Option<DialogInfo>,
+    /// Humanized reports and acknowledged progress; empty for raw input.
+    #[serde(flatten)]
+    pub report: InteractionReport,
 }
 
 fn interaction_error(error: ProtocolError, operation: &str) -> Result<InteractionOutcome, String> {
@@ -379,7 +384,10 @@ fn interaction_error(error: ProtocolError, operation: &str) -> Result<Interactio
             .data
             .as_deref()
             .and_then(|data| serde_json::from_str(data).ok());
-        Ok(InteractionOutcome { dialog })
+        Ok(InteractionOutcome {
+            dialog,
+            ..Default::default()
+        })
     } else {
         Err(format!("{operation} failed: {}", error.message))
     }
@@ -1531,6 +1539,7 @@ impl Instance {
         let outcome = match result {
             Ok(()) => InteractionOutcome {
                 dialog: main_frame.pending_dialog(),
+                ..Default::default()
             },
             Err(e) if e.kind == ProtocolErrorKind::DialogOpened => {
                 let mut outcome = interaction_error(e, "upload")?;
@@ -1591,6 +1600,7 @@ impl Instance {
         }
         Ok(InteractionOutcome {
             dialog: mp.main_frame.pending_dialog(),
+            ..Default::default()
         })
     }
 
@@ -1807,6 +1817,7 @@ impl Instance {
 
         Ok(InteractionOutcome {
             dialog: mp.main_frame.pending_dialog(),
+            ..Default::default()
         })
     }
 
@@ -2404,7 +2415,9 @@ impl InstanceManager {
         x: i32,
         y: i32,
     ) -> Result<InteractionOutcome, String> {
-        self.with_instance(instance_id, |inst, _| inst.click(page_id, x, y))
+        self.click_with_outcome(instance_id, page_id, x, y, Duration::from_secs(60))
+            .map(|r| r.outcome)
+            .map_err(|e| e.message)
     }
 
     /// Take a screenshot.
@@ -2873,9 +2886,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<(i32, i32, InteractionOutcome), String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.click_selector(page_id, selector, frames, deadline::remaining(timeout))
-        })
+        self.click_selector_with_outcome(instance_id, page_id, selector, frames, timeout)
+            .and_then(|r| r.into_click_selector(frames))
+            .map_err(|e| e.message)
     }
 
     /// Hover an element by CSS selector.
@@ -2887,9 +2900,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<(i32, i32), String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.hover(page_id, selector, frames, deadline::remaining(timeout))
-        })
+        self.hover_with_outcome(instance_id, page_id, selector, frames, timeout)
+            .and_then(|r| r.into_hover(frames))
+            .map_err(|e| e.message)
     }
 
     /// Fill an element by CSS selector.
@@ -2902,15 +2915,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<String, String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.fill(
-                page_id,
-                selector,
-                value,
-                frames,
-                deadline::remaining(timeout),
-            )
-        })
+        self.fill_with_outcome(instance_id, page_id, selector, value, frames, timeout)
+            .and_then(|r| r.into_fill(frames))
+            .map_err(|e| e.message)
     }
 
     /// Set a file input's files and return their basenames in argument order.
@@ -2958,9 +2965,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<(), String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.insert_text(page_id, text, frames, deadline::remaining(timeout))
-        })
+        self.insert_text_with_outcome(instance_id, page_id, text, frames, timeout)
+            .and_then(|r| r.into_type(frames))
+            .map_err(|e| e.message)
     }
 
     /// Press a named key.
@@ -2982,9 +2989,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<InteractionOutcome, String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.press(page_id, key, frames, deadline::remaining(timeout))
-        })
+        self.press_with_outcome(instance_id, page_id, key, frames, timeout)
+            .map(|r| r.outcome)
+            .map_err(|e| e.message)
     }
 
     /// Select an option in a `<select>`.
@@ -3016,9 +3023,9 @@ impl InstanceManager {
         selector: Option<&str>,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.scroll(page_id, selector, deadline::remaining(timeout))
-        })
+        self.scroll_with_outcome(instance_id, page_id, selector, timeout)
+            .map(InteractionResult::into_value)
+            .map_err(|e| e.message)
     }
 
     // -----------------------------------------------------------------------

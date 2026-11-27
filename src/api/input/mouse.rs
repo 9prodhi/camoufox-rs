@@ -23,6 +23,13 @@ pub struct TargetBox {
     pub h: f64,
 }
 
+/// Current top-document viewport in CSS pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Viewport {
+    pub width: f64,
+    pub height: f64,
+}
+
 /// Last acknowledged pointer position, owned by the page's humanizer.
 pub struct PointerState {
     pub x: f64,
@@ -79,6 +86,7 @@ pub fn aim_point(target: &TargetBox, rng_seed: u64) -> (f64, f64) {
 
 /// Plan an unheld move ending on the aim pixel, at whole interval slots.
 /// Invalid profiles, geometry, intervals and generator failures return `Invalid`.
+#[cfg(test)]
 pub(crate) fn plan_approach(
     from: &PointerState,
     to: (f64, f64),
@@ -86,6 +94,18 @@ pub(crate) fn plan_approach(
     profile: &HumanProfile,
     interval_ms: f64,
     seed: u64,
+) -> Result<Vec<TimedEvent>, MouseError> {
+    plan_approach_in_viewport(from, to, target, profile, interval_ms, seed, None)
+}
+
+fn plan_approach_in_viewport(
+    from: &PointerState,
+    to: (f64, f64),
+    target: &TargetBox,
+    profile: &HumanProfile,
+    interval_ms: f64,
+    seed: u64,
+    viewport: Option<Viewport>,
 ) -> Result<Vec<TimedEvent>, MouseError> {
     profile
         .validate()
@@ -120,11 +140,19 @@ pub(crate) fn plan_approach(
             "target width exceeds the SigmaDrift limit".into(),
         ));
     }
-    if (from.x, from.y) == to {
+    if viewport.is_some_and(|v| {
+        !v.width.is_finite() || !v.height.is_finite() || v.width < 1. || v.height < 1.
+    }) {
+        return Err(MouseError::Invalid("invalid viewport dimensions".into()));
+    }
+    let clamp = |point| viewport.map_or(point, |v| clamp_to_viewport(point, v));
+    let origin = clamp((from.x, from.y));
+    let to = clamp(to);
+    if origin == to {
         return Ok(Vec::new());
     }
     let sd_seed = NonZeroU64::new(SeededRng::new(seed).next_u64()).unwrap_or(NonZeroU64::MIN);
-    let mut path = generate((from.x, from.y), to, &profile.sd_config(width), sd_seed)
+    let mut path = generate(origin, to, &profile.sd_config(width), sd_seed)
         .map_err(|error| MouseError::Invalid(format!("invalid mouse trajectory: {error:?}")))?;
     if path.len() < 2 || path.windows(2).any(|p| p[1].t <= p[0].t) {
         return Err(MouseError::Invalid(
@@ -139,11 +167,46 @@ pub(crate) fn plan_approach(
             "mouse interval would produce too many samples".into(),
         ));
     }
+    Ok(finish_approach(
+        &mut path,
+        origin,
+        to,
+        interval_ms,
+        viewport,
+    ))
+}
+
+fn finish_approach(
+    path: &mut [Point],
+    origin: (f64, f64),
+    aim: (f64, f64),
+    interval_ms: f64,
+    viewport: Option<Viewport>,
+) -> Vec<TimedEvent> {
     // Anchor the origin; distribute native endpoint error without a final snap.
-    path[0].x = from.x;
-    path[0].y = from.y;
-    correct_endpoint(&mut path, to);
-    Ok(to_moves(&resample(&path, interval_ms), 0))
+    path[0].x = origin.0;
+    path[0].y = origin.1;
+    if let Some(viewport) = viewport {
+        for point in path.iter_mut() {
+            (point.x, point.y) = clamp_to_viewport((point.x, point.y), viewport);
+        }
+    }
+    let aim = viewport.map_or(aim, |v| clamp_to_viewport(aim, v));
+    correct_endpoint(path, aim);
+    // The residual ramp also remains inside the same convex viewport.
+    if let Some(viewport) = viewport {
+        for point in path.iter_mut() {
+            (point.x, point.y) = clamp_to_viewport((point.x, point.y), viewport);
+        }
+    }
+    to_moves(&resample(path, interval_ms), 0)
+}
+
+fn clamp_to_viewport(point: (f64, f64), viewport: Viewport) -> (f64, f64) {
+    (
+        point.0.clamp(0., viewport.width - 1.),
+        point.1.clamp(0., viewport.height - 1.),
+    )
 }
 
 fn correct_endpoint(path: &mut [Point], aim: (f64, f64)) {
@@ -235,7 +298,11 @@ pub(crate) fn move_to_with_clock<S: InputSink, C: Clock>(
     if clock.now() >= deadline {
         return Err(stopped(Stop::Deadline(Progress::default()), 0).0);
     }
-    let mut events = plan_approach(ptr, to, target, profile, interval_ms, seed)?;
+    let viewport = sink
+        .viewport(deadline.saturating_duration_since(clock.now()))
+        .map_err(MouseError::Protocol)?;
+    let mut events =
+        plan_approach_in_viewport(ptr, to, target, profile, interval_ms, seed, viewport)?;
     let budget_ms = deadline
         .saturating_duration_since(clock.now())
         .as_secs_f64()
@@ -445,6 +512,9 @@ mod tests {
         }
     }
     impl InputSink for FakeSink<'_> {
+        fn viewport(&self, _: Duration) -> Result<Option<Viewport>, ProtocolError> {
+            Ok(None)
+        }
         fn mouse(&self, p: MouseEventParams, budget: Duration) -> Result<(), ProtocolError> {
             let mut attempts = self.attempts.borrow_mut();
             let index = attempts.len();
@@ -527,6 +597,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn viewport_clips_path_dipping_below_bottom_before_resampling() {
+        let mut path = [
+            Point {
+                x: 10.,
+                y: 710.,
+                t: 0.,
+            },
+            Point {
+                x: 20.,
+                y: 740.,
+                t: 8.,
+            },
+            Point {
+                x: 30.,
+                y: 750.,
+                t: 16.,
+            },
+            Point {
+                x: 40.,
+                y: 715.,
+                t: 24.,
+            },
+        ];
+        let events = finish_approach(
+            &mut path,
+            (10., 710.),
+            (40., 715.),
+            4.,
+            Some(Viewport {
+                width: 1280.,
+                height: 720.,
+            }),
+        );
+        let points: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let Timed::Mouse(p) = &event.ev else {
+                    panic!("mouse event")
+                };
+                (p.x, p.y)
+            })
+            .collect();
+        assert!(
+            points
+                .iter()
+                .all(|&(x, y)| (0..1280).contains(&x) && (0..720).contains(&y)),
+            "{points:?}"
+        );
+        assert_eq!(points[2], (20, 719));
+        assert_eq!(points.last(), Some(&(40, 715)));
+    }
     #[test]
     fn endpoint_residual_ramps_over_tail() {
         let mut path: Vec<_> = (0..30)

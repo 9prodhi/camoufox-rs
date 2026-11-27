@@ -298,6 +298,23 @@ fn respond<T: Serialize>(result: Result<T, String>) -> DaemonResponse {
     }
 }
 
+fn respond_interaction(
+    result: Result<crate::cli::instance::InteractionResult, crate::cli::instance::InteractionError>,
+) -> DaemonResponse {
+    match result {
+        Ok(value) => DaemonResponse::ok(value.into_value()),
+        Err(error) => error.into_response(),
+    }
+}
+fn respond_interaction_value(
+    result: Result<serde_json::Value, crate::cli::instance::InteractionError>,
+) -> DaemonResponse {
+    match result {
+        Ok(value) => DaemonResponse::ok(value),
+        Err(error) => error.into_response(),
+    }
+}
+
 fn launch_success_data(result: LaunchedInstance) -> serde_json::Value {
     let mut data =
         json!({"instance_id": result.instance_id, "version": result.version, "pid": result.pid});
@@ -333,6 +350,14 @@ pub(crate) fn with_dialog(
     if let Some(dialog) = outcome.dialog {
         value["dialog"] = json!(dialog);
     }
+    if let serde_json::Value::Object(fields) =
+        serde_json::to_value(outcome.report).expect("interaction report")
+    {
+        value
+            .as_object_mut()
+            .expect("interaction object")
+            .extend(fields);
+    }
     value
 }
 
@@ -340,10 +365,6 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant)
     // Derive the duration once; instance-scoped locking lives in the manager.
     let timeout = Duration::from_secs(request.timeout_secs());
     let _deadline = deadline::enter(received_at + timeout);
-    #[cfg(feature = "humanize")]
-    if let Some(response) = mgr.humanized_request(&request, timeout) {
-        return response;
-    }
     match request {
         DaemonRequest::Ping => DaemonResponse::ok(json!({"instance_count": mgr.instance_count()})),
         DaemonRequest::List => DaemonResponse::ok(json!({"instances": mgr.list()})),
@@ -387,9 +408,9 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant)
         DaemonRequest::Click { instance_id, page_id, x, y, .. } => {
             let log = mgr.download_log(&instance_id);
             let seq = log.as_ref().map(|l| l.snapshot().0);
-            let res = mgr.click(&instance_id, &page_id, x, y);
-            respond(res.map(|o| {
-                let mut obj = with_dialog(json!({"clicked": true, "x": x, "y": y}), o);
+            let res = mgr.click_with_outcome(&instance_id, &page_id, x, y, timeout);
+            respond_interaction_value(res.map(|result| {
+                let mut obj = result.into_value();
                 if let (Some(log), Some(seq)) = (log, seq) {
                     let mut dl = log.since(seq);
                     if !dl.is_empty() {
@@ -403,9 +424,9 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant)
         DaemonRequest::ClickSelector { instance_id, page_id, selector, frames, .. } => {
             let log = mgr.download_log(&instance_id);
             let seq = log.as_ref().map(|l| l.snapshot().0);
-            let res = mgr.click_selector(&instance_id, &page_id, &selector, &frames, timeout);
-            respond(res.map(|(x, y, o)| {
-                let mut obj = with_dialog(json!({"clicked": true, "selector": selector, "x": x, "y": y}), o);
+            let res = mgr.click_selector_with_outcome(&instance_id, &page_id, &selector, &frames, timeout);
+            respond_interaction_value(res.map(|result| {
+                let mut obj = result.into_value();
                 if let (Some(log), Some(seq)) = (log, seq) {
                     let mut dl = log.since(seq);
                     if !dl.is_empty() {
@@ -430,12 +451,12 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant)
         DaemonRequest::Wait { instance_id, page_id, selector, frames, .. } => respond(mgr.wait_for_selector(&instance_id, &page_id, &selector, &frames, timeout).map(|waited_ms| json!({"found": true, "selector": selector, "waited_ms": waited_ms}))),
         DaemonRequest::SetCookie { instance_id, page_id, name, value, url, domain, path, secure, http_only, .. } => respond(mgr.set_cookie(&instance_id, &page_id, &name, &value, url.as_deref(), domain.as_deref(), path.as_deref(), secure, http_only, timeout)),
         DaemonRequest::SetHeader { instance_id, page_id, name, value } => respond(mgr.set_header(&instance_id, &page_id, &name, &value).map(|headers| { let headers: Vec<_> = headers.iter().map(|(n,v)| json!({"name": n, "value": v})).collect(); json!({"header_set": name, "headers": headers}) })),
-        DaemonRequest::Fill { instance_id, page_id, selector, value, frames, .. } => respond(mgr.fill(&instance_id, &page_id, &selector, &value, &frames, timeout).map(|tag| json!({"filled": true, "selector": selector, "tag": tag, "value": value}))),
-        DaemonRequest::Type { instance_id, page_id, text, frames, timeout_secs } => respond(mgr.insert_text_with_timeout(&instance_id, &page_id, &text, &frames, Duration::from_secs(timeout_secs)).map(|()| json!({"typed": text}))),
-        DaemonRequest::Press { instance_id, page_id, key, frames, timeout_secs } => respond(mgr.press_with_timeout(&instance_id, &page_id, &key, &frames, Duration::from_secs(timeout_secs)).map(|o| with_dialog(json!({"pressed": key}), o))),
-        DaemonRequest::Hover { instance_id, page_id, selector, frames, .. } => respond(mgr.hover(&instance_id, &page_id, &selector, &frames, timeout).map(|(x,y)| json!({"hovered": true, "selector": selector, "x": x, "y": y}))),
+        DaemonRequest::Fill { instance_id, page_id, selector, value, frames, .. } => respond_interaction(mgr.fill_with_outcome(&instance_id, &page_id, &selector, &value, &frames, timeout)),
+        DaemonRequest::Type { instance_id, page_id, text, frames, timeout_secs } => respond_interaction(mgr.insert_text_with_outcome(&instance_id, &page_id, &text, &frames, Duration::from_secs(timeout_secs))),
+        DaemonRequest::Press { instance_id, page_id, key, frames, timeout_secs } => respond_interaction(mgr.press_with_outcome(&instance_id, &page_id, &key, &frames, Duration::from_secs(timeout_secs))),
+        DaemonRequest::Hover { instance_id, page_id, selector, frames, .. } => respond_interaction(mgr.hover_with_outcome(&instance_id, &page_id, &selector, &frames, timeout)),
         DaemonRequest::Select { instance_id, page_id, selector, value, frames, .. } => respond(mgr.select_option(&instance_id, &page_id, &selector, &value, &frames, timeout).map(|r| json!({"selected": true, "selector": selector, "option_value": r.get("value"), "option_text": r.get("text")}))),
-        DaemonRequest::Scroll { instance_id, page_id, selector, .. } => respond(mgr.scroll(&instance_id, &page_id, selector.as_deref(), timeout)),
+        DaemonRequest::Scroll { instance_id, page_id, selector, .. } => respond_interaction(mgr.scroll_with_outcome(&instance_id, &page_id, selector.as_deref(), timeout)),
         DaemonRequest::Tabs { instance_id, .. } => respond(mgr.tabs(&instance_id, timeout).map(|tabs| json!({"tabs": tabs}))),
         DaemonRequest::CloseTab { instance_id, page_id } => respond(mgr.close_tab_with_result(&instance_id, &page_id)),
         DaemonRequest::Downloads {

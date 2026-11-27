@@ -30,7 +30,9 @@ impl InputSink for NavigatingSink {
         Ok(())
     }
     fn evaluate(&self, expr: &str, _: Duration) -> Result<Value, ProtocolError> {
-        let v = if expr.contains("humanize.document") {
+        let v = if expr == "[window.innerWidth, window.innerHeight]" {
+            json!([1280, 720])
+        } else if expr.contains("humanize.document") {
             if self.sent.get() == 0 {
                 json!("first")
             } else {
@@ -162,7 +164,9 @@ impl InputSink for PostMoveNavigation {
         })
     }
     fn evaluate(&self, e: &str, _: Duration) -> Result<Value, ProtocolError> {
-        let v = if e.contains("humanize.document") {
+        let v = if e == "[window.innerWidth, window.innerHeight]" {
+            json!([1280, 720])
+        } else if e.contains("humanize.document") {
             if self.moved.get() {
                 Value::Null
             } else {
@@ -225,7 +229,9 @@ impl InputSink for FillNavigation {
         Ok(())
     }
     fn evaluate(&self, e: &str, _: Duration) -> Result<Value, ProtocolError> {
-        let v = if e.contains("humanize.document") {
+        let v = if e == "[window.innerWidth, window.innerHeight]" {
+            json!([1280, 720])
+        } else if e.contains("humanize.document") {
             if self.cleared.get() {
                 Value::Null
             } else {

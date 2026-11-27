@@ -190,7 +190,12 @@ impl Humanizer {
                 if (!state) {{
                     state = {{ token: {}, unloading: false }};
                     window[key] = state;
-                    const unloading = event => {{ if (event.isTrusted) state.unloading = true; }};
+                    const unloading = event => {{
+                        if (event.isTrusted) {{
+                            state.unloading = true;
+                            globalThis.__camoufoxHumanizeDocumentUnloading?.(state.token);
+                        }}
+                    }};
                     window.addEventListener('beforeunload', unloading, true);
                     window.addEventListener('pagehide', unloading, true);
                     window.addEventListener('pageshow', event => {{ if (event.isTrusted) state.unloading = false; }}, true);
@@ -213,7 +218,16 @@ impl Humanizer {
             self.verified = false;
             self.document = Some(document.clone());
         }
-        Ok(GuardedSink { sink, document })
+        let watch = sink.watch_document(document.clone(), budget(deadline)?)?;
+        let guarded = GuardedSink {
+            sink,
+            document,
+            watch,
+            viewport: std::cell::OnceCell::new(),
+        };
+        // Re-read after subscribing/installing the binding to close setup races.
+        guarded.check(budget(deadline)?)?;
+        Ok(guarded)
     }
     fn report(&mut self) -> ActionReport {
         let mut report = ActionReport::default();
@@ -585,12 +599,17 @@ fn rect<S: InputSink>(
 struct GuardedSink<'a, S> {
     sink: &'a S,
     document: Value,
+    watch: Option<super::document::DocumentWatch>,
+    viewport: std::cell::OnceCell<Option<mouse::Viewport>>,
 }
 impl<S: InputSink> GuardedSink<'_, S> {
     fn check(&self, budget: Duration) -> Result<Duration, ProtocolError> {
         self.check_budget(budget, false)
     }
     fn check_budget(&self, budget: Duration, cleanup: bool) -> Result<Duration, ProtocolError> {
+        if let Some(watch) = &self.watch {
+            watch.check()?;
+        }
         let start = Instant::now();
         if budget.is_zero() {
             return Err(ProtocolError::timeout_msg(
@@ -621,6 +640,14 @@ impl<S: InputSink> GuardedSink<'_, S> {
     }
 }
 impl<S: InputSink> InputSink for GuardedSink<'_, S> {
+    fn viewport(&self, b: Duration) -> Result<Option<mouse::Viewport>, ProtocolError> {
+        if let Some(viewport) = self.viewport.get() {
+            return Ok(*viewport);
+        }
+        let viewport = self.sink.viewport(self.check(b)?)?;
+        let _ = self.viewport.set(viewport);
+        Ok(viewport)
+    }
     fn cleanup_mouse(&self, p: MouseEventParams, b: Duration) -> Result<(), ProtocolError> {
         let b = self.check_budget(b, true)?;
         self.sink.cleanup_mouse(p, b)
@@ -638,7 +665,19 @@ impl<S: InputSink> InputSink for GuardedSink<'_, S> {
         self.sink.hit_test(s, x, y, b)
     }
     fn mouse(&self, p: MouseEventParams, b: Duration) -> Result<(), ProtocolError> {
-        let b = self.check(b)?;
+        // v159 fences queued move delivery before every evaluate. Lifecycle
+        // notifications keep this per-event check local, preserving coalescing.
+        // Press/release retain the synchronous document-token barrier.
+        let b = if p.r#type == "mousemove" {
+            if let Some(watch) = &self.watch {
+                watch.check()?;
+                b
+            } else {
+                self.check(b)?
+            }
+        } else {
+            self.check(b)?
+        };
         self.sink.mouse(p, b)
     }
     fn key(&self, p: KeyEventParams, b: Duration) -> Result<(), ProtocolError> {

@@ -22,6 +22,8 @@ use std::time::Duration;
 pub enum ProtocolErrorKind {
     /// Protocol error from the server (response had `error` field).
     Response,
+    /// An action was interrupted by replacement of its document.
+    NavigationInterrupted,
     /// An explicitly scoped frame is no longer tracked.
     FrameDetached,
     /// JavaScript threw while evaluating an expression.

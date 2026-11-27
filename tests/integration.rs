@@ -274,7 +274,18 @@ fn cli_error_kind_missing_selector_preserves_plain_stderr() {
     assert_eq!(response["ok"], false);
     assert_eq!(response["kind"], "selector_not_found");
     assert_eq!(response["error"], "selector not found: #missing");
-    assert!(response.get("data").is_none());
+    if cfg!(feature = "humanize") && std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref() != Some("0")
+    {
+        // C10 retains reports even when the target is missing before movement.
+        assert_eq!(response["data"]["path_completed"], 0.0);
+        assert_eq!(response["data"]["last_point"], serde_json::json!([0, 0]));
+        assert_eq!(
+            response["data"]["warnings"],
+            serde_json::json!(["running at 125 Hz (official Camoufox move interval 8 ms)"])
+        );
+    } else {
+        assert!(response.get("data").is_none());
+    }
 
     let plain = run(false);
     assert_eq!(plain.status.code(), Some(1));

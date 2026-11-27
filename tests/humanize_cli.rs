@@ -51,8 +51,17 @@ impl Harness {
             id: String::new(),
         };
         let end = Instant::now() + Duration::from_secs(5);
-        while !h.socket().exists() {
-            assert!(Instant::now() < end);
+        // bind() creates the path before listen() can accept connections.
+        // Probe readiness instead of treating path existence as a ready daemon.
+        loop {
+            if let Ok(probe) = UnixStream::connect(h.socket()) {
+                drop(probe);
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "private daemon did not accept connections"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let launched = h.call("Launch", json!({"no_humanize":off,"dialogs":dialogs}));
@@ -80,7 +89,8 @@ impl Harness {
             params["instance_id"] = json!(self.id);
             params["page_id"] = json!("p1");
         }
-        let mut s = UnixStream::connect(self.socket()).unwrap();
+        let mut s = UnixStream::connect(self.socket())
+            .unwrap_or_else(|error| panic!("{method}: private daemon connection failed: {error}"));
         s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
         writeln!(s, "{}", json!({"method":method,"params":params})).unwrap();
         let mut line = String::new();
@@ -421,4 +431,162 @@ fn new_action_after_cancelled_beforeunload_proceeds() {
     assert_eq!(h.eval("location.search"), "");
     h.call_ok("ClickSelector", json!({"selector":"#b"}));
     assert_eq!(h.eval("window.clicks"), 2);
+}
+
+#[test]
+#[ignore]
+fn document_binding_is_absent_from_main_world() {
+    let h = Harness::new(false);
+    h.call_ok("Press", json!({"key":"Enter"}));
+    let names = h.call_ok("Evaluate", json!({"expression":"Object.getOwnPropertyNames(window).filter(n => n.startsWith('__camoufoxHumanize_'))"}))["result"].clone();
+    let names = names.as_array().unwrap();
+    assert_eq!(names.len(), 1, "{names:?}");
+    for name in names {
+        let expr = format!("typeof window[{name}] === 'undefined' && !Object.getOwnPropertyNames(window).includes({name})");
+        assert_eq!(h.eval(&expr), true, "binding leaked: {name}");
+    }
+}
+
+#[test]
+#[ignore]
+fn final_fix_c3_scroll_handles_horizontal_and_ancestor_clipping() {
+    for horizontal in [true, false] {
+        let h = Harness::new(false);
+        if horizontal {
+            h.eval("document.body.innerHTML='<button id=t style=\"position:absolute;left:2200px;top:100px\">target</button>'");
+        } else {
+            h.eval("document.body.innerHTML='<div style=\"position:absolute;left:100px;top:100px;width:200px;height:100px;overflow:hidden\"><button id=t style=\"margin-top:200px\">target</button></div>'");
+        }
+        let data = h.call_ok("Scroll", json!({"selector":"#t","timeout_secs":10}));
+        assert_eq!(
+            data["scroll_fallback"], true,
+            "horizontal={horizontal}: {data}"
+        );
+        assert_eq!(h.eval("(() => {const r=t.getBoundingClientRect();return r.right>0 && r.left<innerWidth && r.bottom>0 && r.top<innerHeight})()"), true);
+        if !horizontal {
+            assert_eq!(h.eval("t.parentElement.scrollTop > 0"), true);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn final_fix_c4_pointer_approaches_scroll_region_before_wheel() {
+    let h = Harness::new(false);
+    h.eval("document.body.innerHTML='<div id=region style=\"position:absolute;left:300px;top:150px;width:250px;height:180px;overflow:auto\"><div style=\"height:700px;padding-top:500px\"><button id=t>target</button></div></div>';window.wheelAt=[];region.addEventListener('wheel',e=>wheelAt.push([e.clientX,e.clientY]),{passive:true})");
+    let data = h.call_ok("Scroll", json!({"selector":"#t","timeout_secs":10}));
+    assert!(data.get("scroll_fallback").is_none(), "{data}");
+    assert_eq!(
+        h.eval("wheelAt.length>0 && wheelAt.every(([x,y])=>x>300&&x<550&&y>150&&y<330)"),
+        true
+    );
+    assert!(h.eval("window.moves").as_u64().unwrap() >= 10);
+}
+
+#[test]
+#[ignore]
+fn final_fix_c5_outside_coordinate_never_clicks_boundary() {
+    let h = Harness::new(false);
+    for (x, y) in [(-1, 0), (0, -1), (100000, 0), (0, 100000)] {
+        let response = h.call("Click", json!({"x":x,"y":y}));
+        assert_eq!(response["ok"], false, "{response}");
+        assert_eq!(response["kind"], "invalid_argument", "{response}");
+        assert!(response["error"]
+            .as_str()
+            .unwrap()
+            .contains("coordinate outside the viewport"));
+    }
+    assert_eq!(h.eval("window.moves"), 0);
+    assert_eq!(h.eval("window.before"), 0);
+}
+
+#[test]
+#[ignore]
+fn final_fix_c6_fill_preserves_literal_tab_in_textarea() {
+    let h = Harness::new(false);
+    h.eval("document.body.innerHTML='<textarea id=t></textarea><input id=other>';window.tabKeys=0;document.addEventListener('keydown',e=>{if(e.key==='Tab')tabKeys++})");
+    let data = h.call_ok(
+        "Fill",
+        json!({"selector":"#t","value":"a\n\tb","timeout_secs":10}),
+    );
+    assert_eq!(h.eval("t.value"), "a\n\tb");
+    assert_eq!(h.eval("other.value"), "");
+    assert_eq!(data["pasted"], json!(["\t"]));
+    assert_eq!(h.eval("tabKeys"), 0);
+    h.call_ok("Type", json!({"text":"\t","timeout_secs":10}));
+    assert_eq!(h.eval("tabKeys"), 1);
+    assert_eq!(h.eval("document.activeElement.id"), "other");
+}
+
+#[test]
+#[ignore]
+fn final_fix_c7_scoped_frame_removal_retains_kind_and_context() {
+    let h = Harness::new(false);
+    h.eval("document.body.innerHTML='<iframe id=f></iframe>';f.contentDocument.body.innerHTML='<input id=t>';f.contentDocument.querySelector('#t').addEventListener('keydown',()=>f.remove())");
+    let response = h.call(
+        "Fill",
+        json!({"selector":"#t","value":"abc","frames":["#f"],"timeout_secs":10}),
+    );
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(response["kind"], "frame_detached", "{response}");
+    assert!(
+        response["error"].as_str().unwrap().contains("--frame #f"),
+        "{response}"
+    );
+}
+
+#[test]
+#[ignore]
+fn final_fix_c9_dialog_while_clearing_fill_is_incomplete() {
+    let h = Harness::new(false);
+    h.eval("i.value='old';i.addEventListener('input',()=>alert('clear stopped'),{once:true})");
+    let data = h.call_ok("Fill", json!({"selector":"#i","value":"new"}));
+    assert_eq!(data["dialog"]["message"], "clear stopped", "{data}");
+    assert_eq!(data["filled"], false, "{data}");
+    assert!(data.get("value").is_none(), "{data}");
+}
+
+#[test]
+#[ignore]
+fn final_fix_c10_fallback_report_survives_later_failure() {
+    let h = Harness::new(false);
+    h.eval("document.body.innerHTML='<div style=\"position:absolute;left:100px;top:100px;width:200px;height:100px;overflow:hidden\"><button id=t style=\"margin-top:200px\">target</button></div><div style=\"position:fixed;inset:0;z-index:99\"></div>'");
+    let response = h.call("ClickSelector", json!({"selector":"#t","timeout_secs":10}));
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(response["data"]["scroll_fallback"], true, "{response}");
+    assert!(response["data"]["warnings"].is_array(), "{response}");
+}
+
+#[test]
+#[ignore]
+fn final_fix_c10_compression_survives_typing_dialog() {
+    let h = Harness::new(false);
+    h.eval("i.focus();i.addEventListener('keydown',()=>alert('stop'),{once:true})");
+    let data = h.call_ok("Type", json!({"text":"a".repeat(200),"timeout_secs":1}));
+    assert_eq!(data["dialog"]["message"], "stop", "{data}");
+    assert_eq!(data["humanize_compressed"], true, "{data}");
+    assert!(data["warnings"].is_array(), "{data}");
+}
+
+#[test]
+#[ignore]
+fn final_fix_c4_document_scroll_region_uses_viewport_after_prior_scroll() {
+    let h = Harness::new(false);
+    h.eval("document.documentElement.style.overflow='auto';document.body.style.height='10000px';far.style.top='6000px';scrollTo(0,2000);window.wheelAt=[];addEventListener('wheel',e=>wheelAt.push([e.clientX,e.clientY]),{passive:true})");
+    let data = h.call_ok("Scroll", json!({"selector":"#far","timeout_secs":15}));
+    assert!(data.get("scroll_fallback").is_none(), "{data}");
+    assert_eq!(h.eval("wheelAt.length>0 && wheelAt[0][0]>innerWidth/4 && wheelAt[0][0]<innerWidth*3/4 && wheelAt[0][1]>innerHeight/4 && wheelAt[0][1]<innerHeight*3/4"),true);
+}
+
+#[test]
+#[ignore]
+fn final_fix_c4_scaled_scroll_region_approach_stays_inside_visible_port() {
+    let h = Harness::new(false);
+    h.eval("document.body.innerHTML='<div id=region style=\"position:absolute;left:300px;top:150px;width:250px;height:180px;overflow:auto;transform:scale(.5);transform-origin:top left\"><div style=\"height:700px;padding-top:500px\"><button id=t>target</button></div></div>';window.wheelAt=[];region.addEventListener('wheel',e=>wheelAt.push([e.clientX,e.clientY]),{passive:true})");
+    let data = h.call_ok("Scroll", json!({"selector":"#t","timeout_secs":10}));
+    assert!(data.get("scroll_fallback").is_none(), "{data}");
+    assert_eq!(
+        h.eval("wheelAt.length>0 && wheelAt.every(([x,y])=>x>300&&x<425&&y>150&&y<240)"),
+        true
+    );
 }

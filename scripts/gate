@@ -103,6 +103,12 @@ browser_tier() {
         for test in integration launch_profile network_cassette cli_regression; do
             cargo test --features "$features" --test "$test" -- --ignored --test-threads=1 || exit "$?"
         done
+        if [[ "$tier" == tier3 ]]; then
+            for test in humanize_cli humanize_manager humanize_mouse humanize_keyboard humanize_wheel humanize_interval; do
+                cargo test --features "$features" --test "$test" -- --ignored --test-threads=1 || exit "$?"
+            done
+            cargo test --features "$features" --test humanizer -- --test-threads=1 || exit "$?"
+        fi
     )
 }
 

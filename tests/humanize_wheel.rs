@@ -162,7 +162,8 @@ fn wheel_events_precede_scroll() {
     .unwrap();
     assert!(outcome.notches > 0);
     assert!(!outcome.fallback, "{outcome:?}");
-    assert_eq!(evaluate(&frame, "(() => { const r = document.querySelector('#target').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()"), true);
+    // R43 defines in-view as viewport intersection on both axes.
+    assert_eq!(evaluate(&frame, "(() => { const r = document.querySelector('#target').getBoundingClientRect(); return r.right > 0 && r.left < innerWidth && r.bottom > 0 && r.top < innerHeight; })()"), true);
     let events = evaluate(
         &frame,
         "JSON.parse(document.documentElement.dataset.events)",
@@ -216,7 +217,8 @@ fn unreachable_container_reports_fallback() {
     )
     .unwrap();
     assert!(outcome.fallback, "{outcome:?}");
-    assert_eq!(outcome.notches, 3);
+    // Geometry identifies a non-wheel scrollport, so fallback is immediate.
+    assert_eq!(outcome.notches, 0);
     assert!(
         evaluate(&frame, "document.querySelector('#container').scrollTop")
             .as_f64()
@@ -235,6 +237,6 @@ fn unreachable_container_reports_fallback() {
             .iter()
             .filter(|event| event["type"] == "wheel")
             .count(),
-        3
+        0
     );
 }

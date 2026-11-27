@@ -50,6 +50,7 @@ pub enum MouseError {
         reason: String,
         progress: f64,
         last: Option<(i32, i32)>,
+        compressed: bool,
     },
     // Constructed by Task 11 after its bounded re-aim sequence.
     Covered(String),
@@ -250,6 +251,7 @@ fn stopped(stop: Stop, count: usize) -> (MouseError, Progress) {
                 progress.sent as f64 / count as f64
             },
             last: progress.last_point,
+            compressed: false,
         },
         progress,
     )
@@ -321,7 +323,13 @@ pub(crate) fn move_to_with_clock<S: InputSink, C: Clock>(
             })
         }
         Err(stop) => {
-            let (error, progress) = stopped(stop, events.len());
+            let (mut error, progress) = stopped(stop, events.len());
+            if let MouseError::Stopped {
+                compressed: flag, ..
+            } = &mut error
+            {
+                *flag = compressed;
+            }
             if let Some((x, y)) = progress.last_point {
                 ptr.x = f64::from(x);
                 ptr.y = f64::from(y);
@@ -372,7 +380,7 @@ pub(crate) fn press_release_with_clock<S: InputSink, C: Clock>(
             }),
         })
         .collect();
-    compress(
+    let compressed = compress(
         &mut events,
         deadline
             .saturating_duration_since(clock.now())
@@ -382,7 +390,13 @@ pub(crate) fn press_release_with_clock<S: InputSink, C: Clock>(
     match run_paced(sink, clock, &events, deadline) {
         Ok(_) => Ok(()),
         Err(stop) => {
-            let (error, progress) = stopped(stop, events.len());
+            let (mut error, progress) = stopped(stop, events.len());
+            if let MouseError::Stopped {
+                compressed: flag, ..
+            } = &mut error
+            {
+                *flag = compressed;
+            }
             // An acknowledged down may leave the button held. As with Shift,
             // safe cleanup can overrun the action deadline by at most 250 ms.
             if progress.sent == 1

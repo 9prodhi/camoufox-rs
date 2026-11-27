@@ -71,8 +71,22 @@ pub(crate) fn scroll_with_clock<S: InputSink, C: Clock>(
                 fallback: false,
             });
         }
-        if stalled >= NO_PROGRESS_NOTCHES || clock.now() >= wheel_deadline {
-            evaluate(sink, clock, &fallback_js, deadline)?;
+        if current.needs_fallback || stalled >= NO_PROGRESS_NOTCHES || clock.now() >= wheel_deadline
+        {
+            evaluate(sink, clock, &fallback_js, deadline).map_err(|mut error| {
+                let mut data = error
+                    .data
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if error.kind == crate::protocol::errors::ProtocolErrorKind::DialogOpened {
+                    data = serde_json::json!({"dialog": data});
+                }
+                data["scroll_fallback"] = Value::Bool(true);
+                error.data = Some(data.to_string());
+                error
+            })?;
             return Ok(ScrollOutcome {
                 notches,
                 fallback: true,
@@ -140,6 +154,8 @@ fn evaluate<S: InputSink, C: Clock>(
 
 #[derive(serde::Deserialize)]
 struct Measurement {
+    #[serde(default, rename = "needsFallback")]
+    needs_fallback: bool,
     distance: f64,
     #[serde(rename = "scrollY")]
     scroll_y: f64,
@@ -176,6 +192,59 @@ fn measure<S: InputSink, C: Clock>(
     Ok(measurement)
 }
 
+/// Visible wheel region, only when vertical wheel input can help. Horizontal
+/// and non-wheel scrollports go directly to the bounded, reported fallback.
+pub(crate) fn scroll_region<S: InputSink>(
+    sink: &S,
+    goal: &ScrollGoal,
+    deadline: Instant,
+) -> Result<Option<super::mouse::TargetBox>, ProtocolError> {
+    let (expression, _) = expressions(goal);
+    let geometry = measure(sink, &SystemClock, &expression, goal, deadline)?;
+    if geometry.distance == 0.0 || geometry.needs_fallback {
+        return Ok(None);
+    }
+    let query = match goal {
+        ScrollGoal::IntoView { selector } => js_query(selector),
+        ScrollGoal::Bottom => "null".into(),
+    };
+    let expression = format!("(() => {{
+        const el={query};
+        let region=null;
+        for(let p=el && (el.parentElement || el.getRootNode().host);p;p=p.parentElement || p.getRootNode().host) {{
+            if(p===document.scrollingElement) continue;
+            const cs=getComputedStyle(p);
+            if(['auto','scroll','overlay'].includes(cs.overflowY) && p.scrollHeight>p.clientHeight) {{ region=p;break; }}
+        }}
+        let l=0,t=0,r=innerWidth,b=innerHeight;
+        for(let p=region;p;p=p.parentElement || p.getRootNode().host) {{
+            if(p===document.scrollingElement) continue;
+            const cs=getComputedStyle(p),box=p.getBoundingClientRect();
+            const sx=box.width/(p.offsetWidth||box.width||1),sy=box.height/(p.offsetHeight||box.height||1);
+            if(p===region || cs.overflowX!=='visible') {{l=Math.max(l,box.left+p.clientLeft*sx);r=Math.min(r,box.left+(p.clientLeft+p.clientWidth)*sx);}}
+            if(p===region || cs.overflowY!=='visible') {{t=Math.max(t,box.top+p.clientTop*sy);b=Math.min(b,box.top+(p.clientTop+p.clientHeight)*sy);}}
+        }}
+        if(r<=l || b<=t) return null;
+        return {{x:l,y:t,w:r-l,h:b-t}};
+    }})()");
+    let raw = evaluate(sink, &SystemClock, &expression, deadline)?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let n = |key| {
+        raw[key]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| ProtocolError::response_msg("humanize", "invalid scroll region"))
+    };
+    Ok(Some(super::mouse::TargetBox {
+        x: n("x")?,
+        y: n("y")?,
+        w: n("w")?,
+        h: n("h")?,
+    }))
+}
+
 fn expressions(goal: &ScrollGoal) -> (String, String) {
     match goal {
         ScrollGoal::IntoView { selector } => {
@@ -188,12 +257,26 @@ fn expressions(goal: &ScrollGoal) -> (String, String) {
                 format!(
                     "(() => {{ const el = {query}; if (!el) return null; \
                 const r = el.getBoundingClientRect(); \
-                const distance = r.top < 0 ? r.top : Math.max(0, r.bottom - innerHeight); \
-                return {{distance, scrollY: window.scrollY}}; }})()"
+                let distance = r.bottom <= 0 ? r.top : (r.top >= innerHeight ? r.bottom - innerHeight : 0); \
+                let needsFallback = r.right <= 0 || r.left >= innerWidth; \
+                for (let p = el.parentElement || el.getRootNode().host; p; p = p.parentElement || p.getRootNode().host) {{ \
+                    if (p === document.scrollingElement) continue; \
+                    const cs = getComputedStyle(p), b = p.getBoundingClientRect(); \
+                    const sx = b.width / (p.offsetWidth || b.width), sy = b.height / (p.offsetHeight || b.height); \
+                    const left = b.left + p.clientLeft*sx, top = b.top + p.clientTop*sy; \
+                    const right = left + p.clientWidth*sx, bottom = top + p.clientHeight*sy; \
+                    if (cs.overflowX !== 'visible' && (r.left < left || r.right > right)) needsFallback = true; \
+                    if (cs.overflowY !== 'visible') {{ \
+                        const delta = r.top < top ? r.top-top : Math.max(0,r.bottom-bottom); \
+                        if (delta !== 0) {{ distance = delta; if (!['auto','scroll','overlay'].includes(cs.overflowY)) needsFallback = true; }} \
+                    }} \
+                }} \
+                if (needsFallback && distance === 0) distance = 1; \
+                return {{distance, needsFallback, scrollY: window.scrollY}}; }})()"
                 ),
                 format!(
                     "(() => {{ const el = {query}; if (!el) throw new Error({missing}); \
-                el.scrollIntoView({{block: \"center\"}}); }})()"
+                el.scrollIntoView({{block: \"center\", inline: \"center\", behavior: \"instant\"}}); }})()"
                 ),
             )
         }
@@ -400,7 +483,9 @@ mod tests {
         );
         assert_eq!(sink.wheels.borrow().len(), 3);
         assert_eq!(sink.fallbacks().len(), 1);
-        assert!(sink.fallbacks()[0].contains("scrollIntoView({block: \"center\"})"));
+        assert!(sink.fallbacks()[0].contains(
+            "scrollIntoView({block: \"center\", inline: \"center\", behavior: \"instant\"})"
+        ));
     }
 
     #[test]

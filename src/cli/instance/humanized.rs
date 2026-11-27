@@ -13,14 +13,47 @@ struct ScopedSink {
     frame: Arc<MainFrame>,
     frame_id: Option<String>,
     ancestors: Vec<(String, String)>,
+    contexts: Option<HashMap<String, String>>,
 }
 impl InputSink for ScopedSink {
+    fn bind_action(&self) -> Result<Option<Box<dyn InputSink + '_>>, ProtocolError> {
+        let contexts = match &self.contexts {
+            Some(contexts) => contexts.clone(),
+            None => self.capture_contexts()?,
+        };
+        for (frame, context) in &contexts {
+            self.frame.check_humanize_context(frame, context)?;
+        }
+        Ok(Some(Box::new(Self {
+            frame: self.frame.clone(),
+            frame_id: self.frame_id.clone(),
+            ancestors: self.ancestors.clone(),
+            contexts: Some(contexts),
+        })))
+    }
+    fn document_binding(&self, b: Duration) -> Result<Option<String>, ProtocolError> {
+        self.frame
+            .humanize_binding_name(deadline::remaining(b))
+            .map(Some)
+    }
     fn viewport(
         &self,
         b: Duration,
     ) -> Result<Option<crate::api::input::mouse::Viewport>, ProtocolError> {
         // Dispatch coordinates are in the top viewport even for frame targets.
-        InputSink::viewport(self.frame.as_ref(), deadline::remaining(b))
+        let raw = checked(self.evaluate_frame(
+            &self.frame.frame_id(),
+            "[innerWidth,innerHeight]",
+            deadline::remaining(b),
+        )?)?;
+        Ok(Some(crate::api::input::mouse::Viewport {
+            width: raw[0].as_f64().ok_or_else(|| {
+                ProtocolError::response_msg("humanize", "invalid viewport dimensions")
+            })?,
+            height: raw[1].as_f64().ok_or_else(|| {
+                ProtocolError::response_msg("humanize", "invalid viewport dimensions")
+            })?,
+        }))
     }
     fn watch_document(
         &self,
@@ -40,10 +73,14 @@ impl InputSink for ScopedSink {
         InputSink::key(self.frame.as_ref(), p, b)
     }
     fn cleanup_evaluate(&self, e: &str, b: Duration) -> Result<Value, ProtocolError> {
-        match &self.frame_id {
-            Some(fid) => self.frame.evaluate_in_frame_raw(fid, e, true, b),
-            None => InputSink::evaluate(self.frame.as_ref(), e, b),
-        }
+        self.evaluate_frame(
+            &self
+                .frame_id
+                .clone()
+                .unwrap_or_else(|| self.frame.frame_id()),
+            e,
+            b,
+        )
     }
     fn mouse(&self, p: MouseEventParams, b: Duration) -> Result<(), ProtocolError> {
         InputSink::mouse(self.frame.as_ref(), p, deadline::remaining(b))
@@ -58,12 +95,14 @@ impl InputSink for ScopedSink {
         InputSink::insert_text(self.frame.as_ref(), t, deadline::remaining(b))
     }
     fn evaluate(&self, e: &str, b: Duration) -> Result<Value, ProtocolError> {
-        match &self.frame_id {
-            Some(fid) => self
-                .frame
-                .evaluate_in_frame_raw(fid, e, true, deadline::remaining(b)),
-            None => InputSink::evaluate(self.frame.as_ref(), e, deadline::remaining(b)),
-        }
+        self.evaluate_frame(
+            &self
+                .frame_id
+                .clone()
+                .unwrap_or_else(|| self.frame.frame_id()),
+            e,
+            deadline::remaining(b),
+        )
     }
     fn target_box(&self, selector: &str, b: Duration) -> Result<TargetBox, ProtocolError> {
         let end = Instant::now() + deadline::remaining(b);
@@ -103,10 +142,9 @@ impl InputSink for ScopedSink {
                 x.round() as i32,
                 y.round() as i32,
             );
-            if checked(self.frame.evaluate_in_frame_raw(
+            if checked(self.evaluate_frame(
                 parent,
                 &expr,
-                true,
                 deadline::remaining(end.saturating_duration_since(Instant::now())),
             )?)? != true
             {
@@ -122,6 +160,40 @@ impl InputSink for ScopedSink {
     }
 }
 impl ScopedSink {
+    fn capture_contexts(&self) -> Result<HashMap<String, String>, ProtocolError> {
+        let mut contexts = HashMap::new();
+        for fid in self.ancestors.iter().map(|(fid, _)| fid.clone()).chain([
+            self.frame.frame_id(),
+            self.frame_id
+                .clone()
+                .unwrap_or_else(|| self.frame.frame_id()),
+        ]) {
+            contexts.insert(fid.clone(), self.frame.humanize_context(&fid)?);
+        }
+        Ok(contexts)
+    }
+    fn evaluate_frame(
+        &self,
+        frame: &str,
+        expression: &str,
+        budget: Duration,
+    ) -> Result<Value, ProtocolError> {
+        if let Some(contexts) = &self.contexts {
+            let context = contexts.get(frame).ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorKind::NavigationInterrupted,
+                    Some("humanize".into()),
+                    "navigation interrupted humanized input",
+                )
+            })?;
+            self.frame
+                .humanize_evaluate(frame, context, expression, budget)
+        } else {
+            self.frame
+                .evaluate_in_frame_raw(frame, expression, true, budget)
+        }
+    }
+
     fn frame_geometry(
         &self,
         parent: &str,
@@ -130,10 +202,9 @@ impl ScopedSink {
     ) -> Result<[f64; 4], ProtocolError> {
         let q = js_query(selector);
         let expr=format!("(() => {{const el={q};if(!el)return null;const r=el.getBoundingClientRect();const cs=getComputedStyle(el);const sx=r.width/el.offsetWidth,sy=r.height/el.offsetHeight;return [r.x+((el.clientLeft||0)+(parseFloat(cs.paddingLeft)||0))*sx,r.y+((el.clientTop||0)+(parseFloat(cs.paddingTop)||0))*sy,sx,sy];}})()");
-        let v = checked(self.frame.evaluate_in_frame_raw(
+        let v = checked(self.evaluate_frame(
             parent,
             &expr,
-            true,
             deadline::remaining(end.saturating_duration_since(Instant::now())),
         )?)?;
         let n = |i| {
@@ -183,9 +254,9 @@ fn humanize_error_kind(error: &HumanizeError) -> ErrorKind {
             ProtocolErrorKind::Closed | ProtocolErrorKind::Crashed => ErrorKind::PageClosed,
             ProtocolErrorKind::Timeout => ErrorKind::Timeout,
             ProtocolErrorKind::DialogOpened => ErrorKind::DialogOpen,
-            ProtocolErrorKind::FrameDetached | ProtocolErrorKind::NavigationBecameDownload => {
-                ErrorKind::Navigation
-            }
+            ProtocolErrorKind::FrameDetached => ErrorKind::FrameDetached,
+            ProtocolErrorKind::NavigationInterrupted
+            | ProtocolErrorKind::NavigationBecameDownload => ErrorKind::Navigation,
             _ => ErrorKind::classify(&error.message),
         },
         HumanizeError::Stopped { reason, progress } => progress
@@ -225,9 +296,7 @@ fn failure(error: HumanizeError, request: &DaemonRequest) -> DaemonResponse {
                 DaemonRequest::Hover { selector, .. } => {
                     json!({"hovered":true,"selector":selector})
                 }
-                DaemonRequest::Fill {
-                    selector, value, ..
-                } => json!({"filled":true,"selector":selector,"value":value}),
+                DaemonRequest::Fill { selector, .. } => json!({"filled":false,"selector":selector}),
                 DaemonRequest::Type { text, .. } => json!({"typed":text}),
                 DaemonRequest::Press { key, .. } => json!({"pressed":key}),
                 _ => json!({}),
@@ -258,6 +327,15 @@ fn failure(error: HumanizeError, request: &DaemonRequest) -> DaemonResponse {
             return DaemonResponse::ok(value);
         }
     };
+    let frames = match request {
+        DaemonRequest::ClickSelector { frames, .. }
+        | DaemonRequest::Hover { frames, .. }
+        | DaemonRequest::Fill { frames, .. }
+        | DaemonRequest::Type { frames, .. }
+        | DaemonRequest::Press { frames, .. } => frames.as_slice(),
+        _ => &[],
+    };
+    let reason = scope_message(frames, reason);
     let mut response = DaemonResponse::err(reason);
     response.kind = Some(kind.as_str().to_owned());
     if progress.as_object().is_some_and(|o| !o.is_empty()) {
@@ -281,11 +359,17 @@ impl Instance {
                 .resolve_child_frame(&fid, selector, deadline::remaining(cap))
                 .map_err(|e| scoped_error(frames, e))?;
         }
-        Ok(ScopedSink {
+        let mut sink = ScopedSink {
             frame,
             frame_id: if frames.is_empty() { None } else { Some(fid) },
             ancestors,
-        })
+            contexts: None,
+        };
+        sink.contexts = Some(
+            sink.capture_contexts()
+                .map_err(|e| scoped_error(frames, e))?,
+        );
+        Ok(sink)
     }
 }
 /// Execute a selected humanized action; mode selection belongs to the manager.
@@ -430,7 +514,7 @@ fn run(
                     selector: s.clone(),
                 });
             let report = h.scroll(sink, &goal, end)?;
-            let data=checked(sink.evaluate("({scrollX:window.scrollX,scrollY:window.scrollY,scrollHeight:document.documentElement.scrollHeight})",end.saturating_duration_since(Instant::now()))?)?;
+            let data = sink.evaluate("({scrollX:window.scrollX,scrollY:window.scrollY,scrollHeight:document.documentElement.scrollHeight})",end.saturating_duration_since(Instant::now())).and_then(checked).map_err(|e| HumanizeError::from(e).with_report(&report))?;
             Ok(report_data(data, report))
         }
         _ => unreachable!(),
@@ -450,6 +534,7 @@ mod tests {
                 kind: Interruption::Protocol(Box::new(ProtocolError::new(kind, None, message))),
                 reason: message.into(),
                 progress: 0.25,
+                compressed: false,
                 last: Some((10, 20)),
             })
         };
@@ -468,7 +553,7 @@ mod tests {
             ),
             (
                 stopped(
-                    ProtocolErrorKind::FrameDetached,
+                    ProtocolErrorKind::NavigationInterrupted,
                     "navigation interrupted humanized input",
                 ),
                 Some(ErrorKind::Navigation),

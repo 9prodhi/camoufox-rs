@@ -12,6 +12,15 @@ pub trait InputSink {
     fn wheel(&self, p: WheelEventParams, budget: Duration) -> Result<(), ProtocolError>;
     fn insert_text(&self, text: &str, budget: Duration) -> Result<(), ProtocolError>;
     fn evaluate(&self, expr: &str, budget: Duration) -> Result<serde_json::Value, ProtocolError>;
+    /// Capture the initial execution context before action setup. Native sinks
+    /// return an adapter whose evaluations never retry in a new document.
+    fn bind_action(&self) -> Result<Option<Box<dyn InputSink + '_>>, ProtocolError> {
+        Ok(None)
+    }
+    /// Native lifecycle binding in the isolated default world.
+    fn document_binding(&self, _budget: Duration) -> Result<Option<String>, ProtocolError> {
+        Ok(None)
+    }
     /// CSS viewport bounds for pointer planning; pure planner test sinks may
     /// explicitly return None when they have no document.
     fn viewport(&self, budget: Duration) -> Result<Option<super::mouse::Viewport>, ProtocolError> {
@@ -94,6 +103,12 @@ pub trait InputSink {
 }
 
 impl InputSink for MainFrame {
+    fn bind_action(&self) -> Result<Option<Box<dyn InputSink + '_>>, ProtocolError> {
+        Ok(Some(Box::new(PinnedFrameSink::new(self, None)?)))
+    }
+    fn document_binding(&self, budget: Duration) -> Result<Option<String>, ProtocolError> {
+        self.humanize_binding_name(budget).map(Some)
+    }
     fn watch_document(
         &self,
         token: serde_json::Value,
@@ -119,6 +134,67 @@ impl InputSink for MainFrame {
 
     fn evaluate(&self, expr: &str, budget: Duration) -> Result<serde_json::Value, ProtocolError> {
         MainFrame::evaluate(self, expr, budget)
+    }
+}
+
+/// Document-bound native evaluator. Dispatch checks are local, so mouse move
+/// coalescing is preserved; evaluations always address the captured context.
+pub(crate) struct PinnedFrameSink<'a> {
+    frame: &'a MainFrame,
+    frame_id: String,
+    context: String,
+}
+impl<'a> PinnedFrameSink<'a> {
+    pub(crate) fn new(frame: &'a MainFrame, frame_id: Option<&str>) -> Result<Self, ProtocolError> {
+        let frame_id = frame_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| frame.frame_id());
+        let context = frame.humanize_context(&frame_id)?;
+        Ok(Self {
+            frame,
+            frame_id,
+            context,
+        })
+    }
+    fn check(&self) -> Result<(), ProtocolError> {
+        self.frame
+            .check_humanize_context(&self.frame_id, &self.context)
+    }
+}
+impl InputSink for PinnedFrameSink<'_> {
+    fn document_binding(&self, b: Duration) -> Result<Option<String>, ProtocolError> {
+        self.check()?;
+        self.frame.humanize_binding_name(b).map(Some)
+    }
+    fn watch_document(
+        &self,
+        t: serde_json::Value,
+        b: Duration,
+    ) -> Result<Option<super::document::DocumentWatch>, ProtocolError> {
+        self.check()?;
+        self.frame
+            .humanize_document_watch(Some(&self.frame_id), t, b)
+            .map(Some)
+    }
+    fn mouse(&self, p: MouseEventParams, b: Duration) -> Result<(), ProtocolError> {
+        self.check()?;
+        self.frame.mouse(p, b)
+    }
+    fn key(&self, p: KeyEventParams, b: Duration) -> Result<(), ProtocolError> {
+        self.check()?;
+        self.frame.key(p, b)
+    }
+    fn wheel(&self, p: WheelEventParams, b: Duration) -> Result<(), ProtocolError> {
+        self.check()?;
+        self.frame.wheel(p, b)
+    }
+    fn insert_text(&self, t: &str, b: Duration) -> Result<(), ProtocolError> {
+        self.check()?;
+        InputSink::insert_text(self.frame, t, b)
+    }
+    fn evaluate(&self, e: &str, b: Duration) -> Result<serde_json::Value, ProtocolError> {
+        self.frame
+            .humanize_evaluate(&self.frame_id, &self.context, e, b)
     }
 }
 

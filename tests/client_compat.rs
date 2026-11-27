@@ -322,3 +322,23 @@ fn persistent_launch_without_instance_id_reports_cleanup_impossible() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn humanize_profile_is_resolved_against_client_cwd() {
+    let (output, request) = old_daemon(
+        OLD_LAUNCH,
+        &["launch", "--humanize-profile", "./profile.json"],
+        false,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = std::path::PathBuf::from(request["params"]["humanize_profile"].as_str().unwrap());
+    assert!(path.is_absolute(), "{path:?}");
+    assert_eq!(
+        path,
+        std::env::current_dir().unwrap().join("./profile.json")
+    );
+}

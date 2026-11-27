@@ -47,7 +47,11 @@ impl InteractionResult {
             });
         }
         let mut data = response.data.unwrap_or_else(|| json!({}));
-        let fields = data.as_object_mut().expect("interaction object");
+        let fields = data.as_object_mut().ok_or_else(|| InteractionError {
+            message: "invalid interaction response: expected an object".into(),
+            kind: ErrorKind::Other,
+            progress: None,
+        })?;
         let dialog = fields
             .remove("dialog")
             .and_then(|v| serde_json::from_value(v).ok());
@@ -139,11 +143,22 @@ impl InteractionResult {
             },
             |dialog| ProtocolError::dialog_opened(None, dialog),
         );
-        InteractionError::from(if operation.is_empty() {
+        let mut result = InteractionError::from(if operation.is_empty() {
             scoped_error(frames, error)
         } else {
             operation_error(frames, operation, error)
-        })
+        });
+        let mut progress = serde_json::to_value(&self.outcome.report).expect("interaction report");
+        if let Some(dialog) = &self.outcome.dialog {
+            progress["dialog"] = json!(dialog);
+        }
+        if self.data["filled"] == false {
+            progress["filled"] = json!(false);
+        }
+        if progress.as_object().is_some_and(|o| !o.is_empty()) {
+            result.progress = Some(progress);
+        }
+        result
     }
     pub(crate) fn position(&self) -> Result<(i32, i32), InteractionError> {
         let coordinate = |key: &str| self.data[key].as_i64().and_then(|n| i32::try_from(n).ok());
@@ -363,9 +378,15 @@ fn raw_interaction(
     use DaemonRequest::*;
     let budget = deadline::remaining(cap);
     match request {
-        Click { page_id, x, y, .. } => inst.click(page_id, *x, *y).map(|outcome| {
-            crate::cli::daemon::with_dialog(json!({"clicked":true,"x":x,"y":y}), outcome)
-        }),
+        Click { page_id, x, y, .. } => {
+            if budget.is_zero() {
+                return Err("timeout: coordinate click budget exhausted".into());
+            }
+            inst.click_with_timeout(page_id, *x, *y, budget)
+                .map(|outcome| {
+                    crate::cli::daemon::with_dialog(json!({"clicked":true,"x":x,"y":y}), outcome)
+                })
+        }
         ClickSelector {
             page_id,
             selector,
@@ -422,6 +443,47 @@ fn raw_interaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raw_coordinate_click_uses_execution_budget() {
+        use super::super::phase_tests::{Harness, Phase};
+        let harness = Harness::new(Phase::ClickMove);
+        let request = DaemonRequest::Click {
+            instance_id: "i".into(),
+            page_id: "p".into(),
+            x: 10,
+            y: 20,
+            timeout_secs: 1,
+        };
+        let started = std::time::Instant::now();
+        let result = raw_interaction(&harness.instance, &request, Duration::from_millis(25));
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(harness.stalled.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn raw_coordinate_click_rejects_exhausted_budget_before_input() {
+        use super::super::phase_tests::{Harness, Phase};
+        let harness = Harness::new(Phase::ClickMove);
+        let request = DaemonRequest::Click {
+            instance_id: "i".into(),
+            page_id: "p".into(),
+            x: 10,
+            y: 20,
+            timeout_secs: 0,
+        };
+        let result = raw_interaction(&harness.instance, &request, Duration::ZERO);
+        assert!(result.is_err(), "{result:?}");
+        assert!(!harness.stalled.load(Ordering::SeqCst));
+    }
+    #[test]
+    fn malformed_interaction_success_returns_error() {
+        let result = InteractionResult::from_response(DaemonResponse::ok(json!([])));
+        assert!(result.is_err());
+    }
     fn interrupted(data: Value) -> InteractionResult {
         InteractionResult::from_response(DaemonResponse::ok(data)).unwrap()
     }
@@ -458,6 +520,23 @@ mod tests {
         let (x,y,outcome) = interrupted(json!({"x":20,"y":30,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_click_selector(&[]).unwrap();
         assert_eq!((x, y), (20, 30));
         assert_eq!(outcome.dialog.unwrap().message, "stop");
+    }
+    #[test]
+    fn incomplete_fill_rust_error_keeps_dialog_and_accumulated_report() {
+        let data = json!({"filled":false,"selector":"#i","typed":0,"warnings":["cadence"],"scroll_fallback":true,"humanize_compressed":true,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}});
+        let result = InteractionResult::from_response(DaemonResponse::ok(data)).unwrap();
+        assert_eq!(result.data["filled"], false);
+        let error = result.into_fill(&["#f".into()]).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::DialogOpen);
+        assert!(error.message.contains("--frame #f"));
+        let progress = error.progress.unwrap();
+        for key in ["scroll_fallback", "humanize_compressed"] {
+            assert_eq!(progress[key], true);
+        }
+        assert_eq!(progress["filled"], false);
+        assert_eq!(progress["typed"], 0);
+        assert_eq!(progress["dialog"]["message"], "stop");
+        assert_eq!(progress["warnings"], json!(["cadence"]));
     }
     #[test]
     fn reports_survive_the_manager_and_daemon_boundary() {

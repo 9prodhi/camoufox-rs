@@ -7,16 +7,27 @@ use crate::protocol::{
 };
 use serde_json::Value;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
     Arc,
 };
 
-pub(crate) const BINDING: &str = "__camoufoxHumanizeDocumentUnloading";
+// Camoufox v159 FrameTree._createIsolatedContext('', true) provisions this
+// unnamed default world as a sandbox. It is not upstream Juggler's main world.
+pub(crate) const WORLD_NAME: &str = "";
+
+pub(crate) fn random_hex() -> Result<String, ProtocolError> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|e| ProtocolError::response_msg("humanize", format!("OS randomness: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
 
 /// An action-scoped subscription to its isolated document's lifecycle.
 /// Dropping it removes every Rust event subscription; the page binding is shared.
 pub struct DocumentWatch {
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<AtomicU8>,
     _guards: Vec<SubscriptionGuard>,
 }
 impl DocumentWatch {
@@ -26,8 +37,9 @@ impl DocumentWatch {
         frame: String,
         context: String,
         token: Value,
+        binding: String,
     ) -> Self {
-        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicU8::new(0));
         let mut guards = Vec::new();
         for method in [
             "Page.bindingCalled",
@@ -37,18 +49,26 @@ impl DocumentWatch {
             "Runtime.executionContextDestroyed",
             "Runtime.executionContextsCleared",
         ] {
-            let (stopped, frame, context, token) = (
+            let (stopped, frame, context, token, binding) = (
                 stopped.clone(),
                 frame.clone(),
                 context.clone(),
                 token.clone(),
+                binding.clone(),
             );
             let id = connection.on_event(
                 session.key(),
                 method,
                 Arc::new(move |event| {
-                    if invalidates(event, &frame, &context, &token) {
-                        stopped.store(true, Ordering::Release);
+                    if invalidates(event, &frame, &context, &token, &binding) {
+                        stopped.fetch_max(
+                            if event.method == "Page.frameDetached" {
+                                2
+                            } else {
+                                1
+                            },
+                            Ordering::AcqRel,
+                        );
                     }
                 }),
             );
@@ -65,22 +85,37 @@ impl DocumentWatch {
         }
     }
     pub(crate) fn check(&self) -> Result<(), ProtocolError> {
-        if self.stopped.load(Ordering::Acquire) {
+        let cause = self.stopped.load(Ordering::Acquire);
+        if cause != 0 {
             Err(ProtocolError::new(
-                ProtocolErrorKind::FrameDetached,
+                if cause == 2 {
+                    ProtocolErrorKind::FrameDetached
+                } else {
+                    ProtocolErrorKind::NavigationInterrupted
+                },
                 Some("humanize".into()),
-                "navigation interrupted humanized input",
+                if cause == 2 {
+                    "frame was detached"
+                } else {
+                    "navigation interrupted humanized input"
+                },
             ))
         } else {
             Ok(())
         }
     }
 }
-fn invalidates(event: &EventMessage, frame: &str, context: &str, token: &Value) -> bool {
+fn invalidates(
+    event: &EventMessage,
+    frame: &str,
+    context: &str,
+    token: &Value,
+    binding: &str,
+) -> bool {
     let p = &event.params;
     match event.method.as_str() {
         "Page.bindingCalled" => {
-            p["name"] == BINDING && p["executionContextId"] == context && &p["payload"] == token
+            p["name"] == binding && p["executionContextId"] == context && &p["payload"] == token
         }
         "Page.navigationStarted" | "Page.navigationCommitted" | "Page.frameDetached" => {
             p["frameId"] == frame
@@ -94,6 +129,7 @@ fn invalidates(event: &EventMessage, frame: &str, context: &str, token: &Value) 
 mod tests {
     use super::*;
     use serde_json::json;
+    const BINDING: &str = "testBinding";
     #[test]
     fn document_watch_filters_other_frames_contexts_and_tokens() {
         let event = |method: &str, params| EventMessage {
@@ -110,13 +146,15 @@ mod tests {
                 &event(method, json!({"frameId":"f"})),
                 "f",
                 "c",
-                &json!("token")
+                &json!("token"),
+                BINDING
             ));
             assert!(!invalidates(
                 &event(method, json!({"frameId":"other"})),
                 "f",
                 "c",
-                &json!("token")
+                &json!("token"),
+                BINDING
             ));
         }
         assert!(invalidates(
@@ -126,7 +164,8 @@ mod tests {
             ),
             "f",
             "c",
-            &json!("token")
+            &json!("token"),
+            BINDING
         ));
         for params in [
             json!({"name":"other","executionContextId":"c","payload":"token"}),
@@ -137,7 +176,8 @@ mod tests {
                 &event("Page.bindingCalled", params),
                 "f",
                 "c",
-                &json!("token")
+                &json!("token"),
+                BINDING
             ));
         }
         assert!(invalidates(
@@ -147,7 +187,8 @@ mod tests {
             ),
             "f",
             "c",
-            &json!("token")
+            &json!("token"),
+            BINDING
         ));
         assert!(!invalidates(
             &event(
@@ -156,7 +197,8 @@ mod tests {
             ),
             "f",
             "c",
-            &json!("token")
+            &json!("token"),
+            BINDING
         ));
     }
 }

@@ -29,6 +29,9 @@ pub enum Run {
 /// keep their base in the same paste run. This implements the input cluster
 /// ranges below, not full Unicode grapheme segmentation.
 pub fn split_runs(text: &str) -> Vec<Run> {
+    split_runs_mode(text, false)
+}
+fn split_runs_mode(text: &str, literal_tabs: bool) -> Vec<Run> {
     let mut runs = Vec::new();
     let mut chars = text.char_indices().peekable();
     while let Some((start, c)) = chars.next() {
@@ -45,7 +48,7 @@ pub fn split_runs(text: &str) -> Vec<Run> {
             join_next = next == '\u{200D}';
         }
         let descriptor = char_descriptor(c);
-        if !attached && descriptor.is_mappable() {
+        if !attached && descriptor.is_mappable() && !(literal_tabs && c == '\t') {
             match runs.last_mut() {
                 Some(Run::Keys(keys)) => keys.push(descriptor),
                 _ => runs.push(Run::Keys(vec![descriptor])),
@@ -85,6 +88,7 @@ pub enum TypeError {
         reason: String,
         typed: usize,
         pasted: Vec<String>,
+        compressed: bool,
     },
     // Reserved for the action layer's pre-dispatch protocol failures.
     Protocol(ProtocolError),
@@ -180,6 +184,26 @@ pub fn type_text<S: InputSink>(
     type_text_with_clock(sink, &SystemClock, text, profile, deadline, seed)
 }
 
+#[allow(clippy::result_large_err)]
+pub(crate) fn type_text_mode<S: InputSink>(
+    sink: &S,
+    text: &str,
+    profile: &HumanProfile,
+    deadline: Instant,
+    seed: u64,
+    literal_tabs: bool,
+) -> Result<TypeOutcome, TypeError> {
+    type_runs_with_clock(
+        sink,
+        &SystemClock,
+        text,
+        profile,
+        deadline,
+        seed,
+        literal_tabs,
+    )
+}
+
 /// Dispatch sequentially, with one best-effort held-Shift release on safe stops.
 /// Navigation/context-loss errors skip cleanup to avoid a new document. Cleanup
 /// may exceed the deadline by at most 250 ms; its result never replaces the stop.
@@ -193,7 +217,19 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
     deadline: Instant,
     seed: u64,
 ) -> Result<TypeOutcome, TypeError> {
-    let mut events = plan_typing(&split_runs(text), profile, seed);
+    type_runs_with_clock(sink, clock, text, profile, deadline, seed, false)
+}
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn type_runs_with_clock<S: InputSink, C: Clock>(
+    sink: &S,
+    clock: &C,
+    text: &str,
+    profile: &HumanProfile,
+    deadline: Instant,
+    seed: u64,
+    literal_tabs: bool,
+) -> Result<TypeOutcome, TypeError> {
+    let mut events = plan_typing(&split_runs_mode(text, literal_tabs), profile, seed);
     let budget_ms = deadline
         .saturating_duration_since(clock.now())
         .as_secs_f64()
@@ -245,6 +281,7 @@ pub(crate) fn type_text_with_clock<S: InputSink, C: Clock>(
             kind,
             typed,
             pasted,
+            compressed,
         }),
         None => Ok(TypeOutcome {
             typed,
@@ -259,6 +296,7 @@ pub(crate) fn navigation_like(error: &ProtocolError) -> bool {
     if matches!(
         error.kind,
         ProtocolErrorKind::FrameDetached
+            | ProtocolErrorKind::NavigationInterrupted
             | ProtocolErrorKind::Closed
             | ProtocolErrorKind::Crashed
             | ProtocolErrorKind::NavigationBecameDownload

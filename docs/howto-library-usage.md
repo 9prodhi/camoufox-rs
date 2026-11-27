@@ -144,6 +144,49 @@ page.dispatch_key_event(key_event)?;
 # }
 ```
 
+### Humanized input
+
+Opt in with `camoufox = { path = "../camoufox-rs", features = ["humanize"] }`.
+This compiles the vendored SigmaDrift shim and requires a C++20-capable GCC or
+Clang toolchain and C++ standard library. Without `humanize`, no C++ is built
+and the core remains pure Rust.
+
+The library does not automatically change raw `MainFrame` dispatch methods.
+Create one `Humanizer` per page and keep it across actions to preserve pointer
+state. `MainFrame` implements `InputSink`; custom sinks can implement that trait
+for testing or scoped input. For example, after focusing a text field:
+
+```rust,no_run
+# #[cfg(feature = "humanize")]
+# fn humanized(page: &camoufox::api::MainFrame) -> Result<(), String> {
+use camoufox::api::input::{interval, profile::HumanProfile, Humanizer};
+use std::time::{Duration, Instant};
+
+// None means the official 8 ms interval; use Browser.getInfo moveIntervalMs
+// when supplied by the browser. The first move verifies the effective cadence.
+let mut humanizer = Humanizer::new(HumanProfile::default(), interval::declared(None), 42);
+let deadline = Instant::now() + Duration::from_secs(10);
+let report = humanizer.type_text(page, "Hello\n", deadline)
+    .map_err(|error| format!("{error:?}"))?;
+println!("{}", serde_json::to_string(&report).unwrap());
+# Ok(())
+# }
+```
+
+`HumanProfile::load(path)` loads and validates a calibrated JSON profile.
+The facade also offers `hover`, `click`, `fill`, `press` and `scroll`, all generic
+over `InputSink` and taking an absolute `Instant` deadline. Map `HumanizeError`
+explicitly rather than blindly retrying a partially completed action. See the
+[API reference](reference-library-api.md#humanized-input-feature--humanize) for
+reports, interruption behavior and known limitations.
+
+For CLI users, a `cli,humanize` build is **default-on**. Use
+`launch --no-humanize` for raw input or `launch --humanize-profile <path.json>`
+for calibration. `CAMOUFOX_HUMANIZE=0` must be in the daemon's environment at
+launch; the client does not forward it. Launch flags override environment,
+which overrides the default. A long humanized CLI action holds the instance,
+so commands on any of its pages wait; other instances are unaffected.
+
 ### File inputs
 
 `MainFrame::set_file_input_files(frame_id, object_id, files)` sends

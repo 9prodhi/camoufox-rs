@@ -166,6 +166,73 @@ adds selector/frame/shadow resolution and validates file paths and input attribu
 
 ---
 
+### Humanized input (feature = `"humanize"`)
+
+`camoufox::api::input::{Humanizer, ActionReport, HumanizeError, Interruption}`
+is the stateful facade over mouse, keyboard, wheel, interval, pacing and RNG
+planners. `Humanizer::new(profile, interval, seed)` takes a validated
+`profile::HumanProfile`, an `interval::MoveInterval` and a `u64` seed. Keep one
+per page. `hover`, `click`, `fill`, `type_text`, `press` and `scroll` are generic
+over `pacing::InputSink` (implemented by `MainFrame`) and accept absolute
+`std::time::Instant` deadlines. Raw `MainFrame` methods remain unchanged.
+See the [usage example](howto-library-usage.md#humanized-input).
+
+The optional feature requires a C++20 compiler and C++ standard library for the
+vendored SigmaDrift shim; builds without it stay pure Rust with no `cc` dependency
+or C++ compilation. In a CLI build with `humanize`, launched instances are
+humanized by default. Precedence: launch flag > `CAMOUFOX_HUMANIZE=0` > default.
+`launch --no-humanize` disables it; `launch --humanize-profile <path.json>` loads
+calibration, otherwise `HumanProfile::default()` applies. The environment variable
+is read by the daemon process at launch, not forwarded by the client. In a build
+without the feature, `--no-humanize` is a no-op; `--humanize-profile` fails with
+kind `invalid_argument` and message
+`this camoufox binary was built without the humanize feature`.
+
+`ActionReport` serializes into CLI action data with these optional fields:
+
+| JSON field | Meaning |
+| --- | --- |
+| `warnings` | Non-empty list of timing/cadence warnings. |
+| `pasted` | Non-empty list of unmappable character runs sent via `insert_text`. Mappable characters use keydown/keyup; newline and tab are Enter and Tab keys. |
+| `scroll_fallback` | Only `true`: programmatic scrolling was required. |
+| `humanize_compressed` | Only `true`: the planned timeline exceeded 0.8 × remaining budget and was uniformly compressed to fit. Rust field: `compressed`. |
+
+Empty lists and false flags are omitted, not emitted as `[]` or `false`.
+The deadline begins when the daemon receives the request. Wheel scrolling falls
+back after three consecutive notches each making less than 1 px of progress, or
+when the wheel phase consumes half the remaining budget. Selectorless scrolling
+wheels until `scrollY` is unchanged for three notches or reaches the bottom,
+then falls back to `scrollTo` bottom. One notch is a 100 px wheel delta.
+
+Official v159 reports an 8 ms interval (also the default when
+`Browser.getInfo.moveIntervalMs` is absent). Launch output and the first
+humanized action per page warn:
+`running at 125 Hz (official Camoufox move interval 8 ms)`.
+On the first humanized move per loaded page, coalesced-event timestamps verify
+the interval; a discrepancy greater than 1 ms produces a warning and the measured
+interval is used. This feature does not make the official browser run at 500 Hz.
+
+A dialog, navigation or protocol error stops multi-step input; in-flight replies
+are awaited. CLI interruptions report `typed` or `path_completed` (fraction) and,
+for pointer progress, `last_point` (last acknowledged coordinates). Inspect
+`HumanizeError` before retrying. No input continues into the new document.
+An action begun after a trusted `beforeunload` but before the new document commits
+can still act on the old document until commit, then stops with kind `navigation`
+(R26).
+
+Selector clicks re-resolve and hit-test just before pressing, re-aim once if
+needed, then fail with kind `selector_not_found` and message
+`target moved or is covered: <selector>` if still blocked. Coordinate clicks
+press the exact requested pixel.
+
+**Known limitations:** a long humanized CLI action holds the instance and delays
+other commands on that instance, even on other pages (A4). Other instances are
+unaffected. Held-button moves on official v159 are delivered one per refresh
+frame, without hover-style batching (F-4); drag is measured/documented only, with
+no batching assertion. The browser patch follow-up is in [TODOS.md](../TODOS.md).
+
+---
+
 ## 2. `camoufox::config`
 
 Process and launch configuration.

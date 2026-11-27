@@ -47,7 +47,14 @@ PY
         cp "$dir/archive.zip" "$scratch/archive.zip" || exit 1
     else
         curl --fail --location --silent --show-error --connect-timeout 15 --max-time 1800 \
-            "$url" -o "$scratch/archive.zip" || exit 1
+            "$url" -o "$scratch/archive.zip" || {
+                # Reserve 3 for remote unavailability, not local curl/setup
+                # failures such as writing the archive (curl exit 23).
+                case $? in
+                    5|6|7|18|22|28|35|52|55|56|60|92) exit 3 ;;
+                    *) exit 1 ;;
+                esac
+            }
     fi
     actual=$(sha256sum "$scratch/archive.zip") || exit 1
     actual=${actual%% *}
@@ -64,11 +71,16 @@ PY
 )
 
 browser_tier() {
-    local tier=$1 name="official-159-$(uname -m)" browser reason features test
+    local tier=$1 name="official-159-$(uname -m)" browser reason features test status
     # Do not inherit an arbitrary, potentially unpinned CAMOUFOX_BIN.
-    if ! browser=$(fetch "$name"); then
-        # fetch diagnostics above give the detailed cause; keep the SKIP line machine-readable.
-        reason='fetch or verification failed; see diagnostics'
+    if browser=$(fetch "$name"); then
+        :
+    else
+        status=$?
+        # Only download/network unavailability may SKIP. Verification and local
+        # setup errors (including checksum mismatches) must always fail closed.
+        [[ "$status" == 3 ]] || return 1
+        reason='download unavailable; see diagnostics'
         printf 'SKIP %s: pinned browser %s not available (%s)\n' "$tier" "$name" "$reason"
         [[ ${GATE_REQUIRE_BROWSERS:-0} != 1 ]]
         return

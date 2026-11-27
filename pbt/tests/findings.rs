@@ -1,6 +1,6 @@
 use camoufox_pbt::{
     dispatch::click_events,
-    gen::{cfg_for, MoveTask, TargetRect},
+    gen::{MoveTask, TargetRect},
     kinematics::{fitts_predicted_mt, kinematics, median},
     sigmadrift::{generate, reference_metrics, SdConfig},
 };
@@ -54,7 +54,6 @@ fn f2_median_movement_time_matches_published_range() {
 }
 
 #[test]
-#[ignore = "F-3: bridge clicks an unchecked endpoint outside the target"]
 fn f3_final_mousedown_lands_inside_target() {
     let task = MoveTask {
         start: (1148.25, 541.0),
@@ -66,8 +65,25 @@ fn f3_final_mousedown_lands_inside_target() {
         },
         seed: NonZeroU64::new(870420123069658170).unwrap(),
     };
-    let path = generate(task.start, task.target.center(), &cfg_for(&task), task.seed).unwrap();
-    let events = click_events(&path, 0.0);
+    // The facade no longer presses the unchecked SigmaDrift endpoint: it
+    // resolves an in-target aim pixel for the press phase (Task 7).
+    let aim = camoufox::api::input::mouse::aim_point(
+        &camoufox::api::input::mouse::TargetBox {
+            x: task.target.x,
+            y: task.target.y,
+            w: task.target.w,
+            h: task.target.h,
+        },
+        task.seed.get(),
+    );
+    let events = click_events(
+        &[camoufox_pbt::sigmadrift::Point {
+            x: aim.0,
+            y: aim.1,
+            t: 0.0,
+        }],
+        0.0,
+    );
     let down = &events
         .iter()
         .rev()

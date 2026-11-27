@@ -91,6 +91,70 @@ CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/cam
 
 **Follow-up:** [Task 17 in the humanized-input plan](../docs/superpowers/plans/2026-11-26-humanized-input.md) owns follow-up on the held-button gap; this task only measures and documents it. Timing and frame indices can vary by host/load. The test fails loudly if the median exceeds one, the recording has fewer than eight occupied frames, the slider fails to drag, or the browser is not v159. It does not establish human-likeness or guarantee that all possible changes in dispatch shape are detected.
 
+## F-5 — Emoji insertion exposes a paste chord (resolved by R31)
+
+- **Status:** resolved by orchestrator ruling **R31**; this is expected Camoufox paste shape, not a library defect.
+- **Property:** `prop_typing_shape` in `tests/browser_keyboard.rs`.
+- **Witness:** `"🦊"`, shrunk from `"2h Vg🦊IJe\"8Fb\\Cf"` (1 of 6 shrink candidates accepted).
+- **Original expectation:** no non-Shift keydown/keyup events for this wholly unmappable string.
+- **Observed:** ControlLeft keydown, KeyV keydown, `beforeinput(inputType=insertFromPaste,data=🦊)`, KeyV keyup, ControlLeft keyup. Final textarea value is correct. The original count was 2 versus 0 for each key direction.
+- **Resolution:** Camoufox implements insertText as a human paste chord. The property now asserts exactly this five-event sequence around every paste and excludes only those four validated key events from mappable-character counts. Other key events remain counted, and descriptor, Shift, pasted-run, beforeinput-data, and final-value assertions remain unchanged.
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=16798344672609909821:0 cargo test --features browser --test browser_keyboard -- --ignored --test-threads=1
+```
+
+## F-6 — Guarded first-move gaps violate interval multiples (RESOLVED, R32)
+
+- **Status:** RESOLVED by **R32**, per orchestrator measurements in the library-fix lane; that fix is not yet merged into this worktree.
+- **Owner:** library humanizer/mouse planner.
+- **Property:** `prop_gap_multiples` in `tests/browser_mouse.rs` now uses R35's Phase 1 statistical bar; the original strict assertion remains as `prop_gap_multiples_strict`, the ignored Phase 2 target.
+- **Original witness:** `MoveTask { start: (423.75, 373.5), target: TargetRect { x: 538.0, y: 139.75, w: 4.5, h: 4.25 }, seed: 3265774102319374258 }`.
+- **Shrunk witness:** same target/seed, start `(540.0,142.0)` (1 of 1 candidates accepted in the final Task 15 run). Timing measures the FIRST Humanizer move from its origin to the generated target, including per-event navigation checks. Shrinking the generated start does not minimize that effective movement distance; this witness is not claimed minimal.
+- **Original strict expectation:** consecutive interior coalesced timestamps differ by a whole multiple of the declared/default **8 ms** interval, ±1 ms, with first/last frames exempt.
+- **Original observation:** interior timestamps **616,630**, gap **14 ms** (2 ms from the nearest multiple). Another run observed **30 ms**, also outside tolerance. Many gaps were approximately 16–17 ms.
+- **Resolution / measurements supplied by orchestrator:** guarded off-grid gaps were **143/675 before**, **34/675 after** R32, compared with **27–44/675 unguarded**. Guarded cadence now equals unguarded cadence. The residual browser-side jitter is tracked separately as F-8; R32 does not claim a perfectly strict interval clock.
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=8322004371889212611:0 cargo test --features phase2 --test browser_mouse prop_gap_multiples_strict -- --ignored --exact --test-threads=1
+```
+
+**Integration follow-up:** R32 resolves the guarded-path cause in the other lane. The orchestrator will rerun browser_mouse after merging both lanes. Under R35 the Phase 1 bar is **>=90%** of interior gaps within ±1 ms of a whole interval multiple per generated move; first and last frames stay exempt. The strict Phase 2 property remains available for F-8.
+
+## F-7 — Browser pointer path violates neighboring-step bound (RESOLVED, R33)
+
+- **Status:** RESOLVED by **R33**, per orchestrator diagnosis/fix in the library-fix lane; that fix is not yet merged into this worktree.
+- **Owner:** library humanizer/mouse planner.
+- **Property:** `prop_no_jump` in `tests/browser_mouse.rs`; its R13 assertion is unchanged.
+- **Witness:** `MoveTask { start: (0.0, 719.0), target: TargetRect { x: 1277.0, y: 717.0, w: 3.0, h: 3.0 }, seed: 792617135540706828 }`.
+- **Expected:** every nonzero step `s_i <= 3 * max(s_(i-1), s_(i+1), 2.0 px)`; missing neighbors count as zero.
+- **Observed:** step 8 was **1016 px** with neighbors **16 px** and **23 px**, giving an allowed bound of **69 px**. Other runs reproduced a **1029 px** step with roughly 14/20 px neighbors. The recorder includes all coalesced coordinates, using the pointermove coordinate only for an empty coalesced list.
+- **Shrinking limitation:** hooks include mapped-edge candidates, but ephyra reported 0 of 0 candidates accepted for this replay. This reproducible witness is not claimed minimal. The original failure persisted after recorder-readiness and scrollbar fixture corrections.
+- **Resolution supplied by orchestrator:** off-viewport intermediate samples were dropped natively, producing the observed jump between delivered samples. Under R33, paths are now clamped to the viewport. The R13 no-jump assertion is unchanged.
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=2509513408811716215:5 cargo test --features browser --test browser_mouse prop_no_jump -- --ignored --test-threads=1
+```
+
+**Integration follow-up:** the orchestrator will rerun browser_mouse after merging the R33 library fix and this lane's property changes. No green browser_mouse result is claimed on the unfixed lane base.
+
+## F-8 — Residual browser-side interval jitter on official v159 (OPEN)
+
+- **Status:** OPEN; **Phase 2 / Task 17 candidate**, tracked under **R35/R37**.
+- **Owner:** browser-side move-gate / coalesced-timestamp follow-up.
+- **Property:** `prop_gap_multiples_strict` in `tests/browser_mouse.rs`, separately named, ignored, and compiled only with the opt-in `phase2` cargo feature (`phase2 = ["browser"]`) under R37. The normal browser gate does not compile or run it.
+- **Observation supplied by orchestrator:** even the **UNGUARDED** path on official v159 has **4–7%** of coalesced-timestamp gaps more than **±1 ms** off whole multiples of **8 ms**. Unguarded off-grid counts were **27–44/675**; after R32 the guarded count was **34/675**, versus **143/675** before the fix.
+- **Cause / scope:** the browser-side ms-granular move gate leaves residual gap jitter independent of the library's navigation guard. F-6's guarded-path cause is resolved; this remaining browser behavior is a distinct open finding.
+- **Trial-merge observation supplied by orchestrator (R37):** the original R35 bar narrowly failed at **59/66 = 0.8939** on-grid. Off-grid gaps (**18, 26, 36, 54 ms**) followed pauses in slow start/end segments: on official v159, a move sent after a pause is delivered on the approximately **16.7 ms refresh tick**, not the **8 ms** clock. This post-pause behavior is part of F-8, not a regression of the library navigation guard.
+- **Phase 1 acceptance (R35/R37):** compute the per-move on-grid fraction only over interior coalesced-timestamp gaps **<= 2 × interval**; require **>=90%** of those gaps within ±1 ms of a whole interval multiple. First and last frames remain exempt. Require **>=20 eligible gaps per generated case**; fewer fail explicitly as vacuous. Failure messages include the eligible count, interval, and excluded post-pause gaps; fraction failures also print the per-case fraction and on-grid/eligible counts.
+- **Phase 2 candidate:** stamp coalesced samples on an exact interval clock, then validate the strict per-gap property. This is a Task 17 candidate, not a change to browser code in Task 15.
+
+```sh
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox cargo test --features phase2 --test browser_mouse prop_gap_multiples_strict -- --ignored --exact --test-threads=1
+```
+
+The strict property is not the Phase 1 acceptance bar and can still fail after R32/R33. Under R37, `scripts/gate pbt-browser` uses only the `browser` feature and therefore cannot select the `phase2`-gated strict property, even with `--ignored`. Explicit `--features phase2` enables it for Phase 2 investigation.
+
 ## Triaged as test bugs
 
 `sd_sample_intervals_within_clamp` once observed **25.000000000000114 ms** from subtraction of accumulated floating-point timestamps. This was a test precision bug, not a fourth finding. The already-landed `1e-9 ms` tolerance addresses it; the property remains enabled. Its tested input set and assertions are unchanged; ruling R12 moved the distance >= 1 precondition from an in-body `assume!` into the generator filter so shrink candidates respect it.

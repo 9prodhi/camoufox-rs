@@ -11,6 +11,7 @@ license = "MIT"
 
 [features]
 browser = []
+phase2 = ["browser"]
 
 [dev-dependencies]
 tiny_http = "0.12"

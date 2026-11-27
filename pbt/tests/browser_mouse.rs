@@ -2,7 +2,9 @@
 mod browser_support;
 use browser_support::{deadline, Fixture};
 use camoufox::api::input::mouse::TargetBox;
-use camoufox_pbt::gen::{gap_move_eligible, move_task, MoveTask, VIEWPORT};
+#[cfg(feature = "phase2")]
+use camoufox_pbt::gen::gap_move_eligible;
+use camoufox_pbt::gen::{move_task, MoveTask, VIEWPORT};
 use ephyra::{BoxGen, Gen, GenExt};
 use serde_json::Value;
 
@@ -170,8 +172,11 @@ fn prop_batching_bound(t: MoveTask) {
 struct GapGrid {
     on_grid: usize,
     total: usize,
+    #[cfg(feature = "phase2")]
     interval: f64,
+    #[cfg(feature = "phase2")]
     excluded: Vec<f64>,
+    #[cfg(feature = "phase2")]
     stamps: Vec<f64>,
 }
 
@@ -192,7 +197,7 @@ fn measure_gap_grid(t: MoveTask) -> GapGrid {
         .flat_map(|e| e["coalesced"].as_array().unwrap())
         .map(|p| p["timeStamp"].as_f64().unwrap())
         .collect();
-    let (eligible, excluded): (Vec<_>, Vec<_>) = stamps
+    let (eligible, _excluded): (Vec<_>, Vec<_>) = stamps
         .windows(2)
         .map(|pair| pair[1] - pair[0])
         .partition(|gap| *gap <= 2.0 * interval);
@@ -207,8 +212,11 @@ fn measure_gap_grid(t: MoveTask) -> GapGrid {
     GapGrid {
         on_grid,
         total,
+        #[cfg(feature = "phase2")]
         interval,
-        excluded,
+        #[cfg(feature = "phase2")]
+        excluded: _excluded,
+        #[cfg(feature = "phase2")]
         stamps,
     }
 }
@@ -216,6 +224,7 @@ fn measure_gap_grid(t: MoveTask) -> GapGrid {
 // U1/R38: clustered browser jitter needs a loose per-move gross-regression
 // guard, paired with a tighter pooled bar. R37 gap eligibility is unchanged.
 // R45 filters generated moves (and shrink candidates), never skips in-body.
+#[cfg(feature = "phase2")]
 #[ephyra::test(gen = viewport_task().filter("distance >= 200 px", gap_move_eligible), tests = 25)]
 #[ignore]
 fn prop_gap_multiples(t: MoveTask) {

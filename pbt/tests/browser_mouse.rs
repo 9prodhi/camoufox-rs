@@ -124,6 +124,19 @@ fn prop_no_jump(t: MoveTask) {
         .windows(2)
         .map(|p| (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1))
         .collect();
+    let distance = t.distance();
+    assert!(
+        steps.len() >= 3,
+        "prop_no_jump requires at least 3 recorded pointer steps, got {} for distance {distance} px",
+        steps.len()
+    );
+    if distance >= 100.0 {
+        assert!(
+            steps.len() >= 10,
+            "prop_no_jump requires at least 10 recorded pointer steps for distance >= 100 px, got {} for distance {distance} px",
+            steps.len()
+        );
+    }
     for (i, &s) in steps.iter().enumerate() {
         let before = i.checked_sub(1).map_or(0.0, |j| steps[j]);
         let after = steps.get(i + 1).copied().unwrap_or(0.0);
@@ -139,6 +152,11 @@ fn prop_no_jump(t: MoveTask) {
 fn prop_batching_bound(t: MoveTask) {
     let (events, interval) = run(t, false, false);
     let frames = moves(&events);
+    assert!(
+        frames.len() >= 3,
+        "prop_batching_bound requires at least 3 recorded pointermove frames, got {}",
+        frames.len()
+    );
     let bound = (16.7 / interval).ceil() as u64 + 1;
     for frame in frames.iter().skip(1).take(frames.len().saturating_sub(2)) {
         assert!(

@@ -116,7 +116,7 @@ CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/cam
 - **Resolution / measurements supplied by orchestrator:** guarded off-grid gaps were **143/675 before**, **34/675 after** R32, compared with **27–44/675 unguarded**. Guarded cadence now equals unguarded cadence. The residual browser-side jitter is tracked separately as F-8; R32 does not claim a perfectly strict interval clock.
 
 ```sh
-CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=8322004371889212611:0 cargo test --features browser --test browser_mouse prop_gap_multiples_strict -- --ignored --exact --test-threads=1
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox EPHYRA_REPLAY=8322004371889212611:0 cargo test --features phase2 --test browser_mouse prop_gap_multiples_strict -- --ignored --exact --test-threads=1
 ```
 
 **Integration follow-up:** R32 resolves the guarded-path cause in the other lane. The orchestrator will rerun browser_mouse after merging both lanes. Under R35 the Phase 1 bar is **>=90%** of interior gaps within ±1 ms of a whole interval multiple per generated move; first and last frames stay exempt. The strict Phase 2 property remains available for F-8.
@@ -140,19 +140,20 @@ CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/cam
 
 ## F-8 — Residual browser-side interval jitter on official v159 (OPEN)
 
-- **Status:** OPEN; **Phase 2 / Task 17 candidate**, tracked under **R35**.
+- **Status:** OPEN; **Phase 2 / Task 17 candidate**, tracked under **R35/R37**.
 - **Owner:** browser-side move-gate / coalesced-timestamp follow-up.
-- **Property:** `prop_gap_multiples_strict` in `tests/browser_mouse.rs`, separately named and ignored as the Phase 2 target.
+- **Property:** `prop_gap_multiples_strict` in `tests/browser_mouse.rs`, separately named, ignored, and compiled only with the opt-in `phase2` cargo feature (`phase2 = ["browser"]`) under R37. The normal browser gate does not compile or run it.
 - **Observation supplied by orchestrator:** even the **UNGUARDED** path on official v159 has **4–7%** of coalesced-timestamp gaps more than **±1 ms** off whole multiples of **8 ms**. Unguarded off-grid counts were **27–44/675**; after R32 the guarded count was **34/675**, versus **143/675** before the fix.
 - **Cause / scope:** the browser-side ms-granular move gate leaves residual gap jitter independent of the library's navigation guard. F-6's guarded-path cause is resolved; this remaining browser behavior is a distinct open finding.
-- **Phase 1 acceptance (R35):** for each generated move, **>=90%** of interior coalesced-timestamp gaps must lie within ±1 ms of a whole interval multiple. First and last frames remain exempt. `prop_gap_multiples` reports the per-case fraction and counts on failure.
+- **Trial-merge observation supplied by orchestrator (R37):** the original R35 bar narrowly failed at **59/66 = 0.8939** on-grid. Off-grid gaps (**18, 26, 36, 54 ms**) followed pauses in slow start/end segments: on official v159, a move sent after a pause is delivered on the approximately **16.7 ms refresh tick**, not the **8 ms** clock. This post-pause behavior is part of F-8, not a regression of the library navigation guard.
+- **Phase 1 acceptance (R35/R37):** compute the per-move on-grid fraction only over interior coalesced-timestamp gaps **<= 2 × interval**; require **>=90%** of those gaps within ±1 ms of a whole interval multiple. First and last frames remain exempt. Require **>=20 eligible gaps per generated case**; fewer fail explicitly as vacuous. Failure messages include the eligible count, interval, and excluded post-pause gaps; fraction failures also print the per-case fraction and on-grid/eligible counts.
 - **Phase 2 candidate:** stamp coalesced samples on an exact interval clock, then validate the strict per-gap property. This is a Task 17 candidate, not a change to browser code in Task 15.
 
 ```sh
-CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox cargo test --features browser --test browser_mouse prop_gap_multiples_strict -- --ignored --exact --test-threads=1
+CAMOUFOX_BIN=/home/om/.cache/camoufox/browsers/official/159.0-beta.43-manual/camoufox cargo test --features phase2 --test browser_mouse prop_gap_multiples_strict -- --ignored --exact --test-threads=1
 ```
 
-The strict property is not the Phase 1 acceptance bar and can still fail after R32/R33. A blanket `--ignored` run also selects it; use the exact Phase 1 property name when checking Phase 1 timing acceptance alone.
+The strict property is not the Phase 1 acceptance bar and can still fail after R32/R33. Under R37, `scripts/gate pbt-browser` uses only the `browser` feature and therefore cannot select the `phase2`-gated strict property, even with `--ignored`. Explicit `--features phase2` enables it for Phase 2 investigation.
 
 ## Triaged as test bugs
 

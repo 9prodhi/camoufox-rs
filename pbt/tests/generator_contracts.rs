@@ -1,7 +1,7 @@
 use camoufox_pbt::{
     gen::{
-        fitts_config, fitts_config_valid, move_task, move_task_size, move_task_valid, partition,
-        MoveTask, Partition, TargetRect,
+        fitts_config, fitts_config_valid, gap_move_eligible, move_task, move_task_size,
+        move_task_valid, partition, MoveTask, Partition, TargetRect,
     },
     sigmadrift::{SdConfig, COORD_LIMIT},
 };
@@ -23,6 +23,20 @@ fn candidates(t: &MoveTask) -> Vec<MoveTask> {
         ControlFlow::Continue(())
     });
     out
+}
+
+#[test]
+fn gap_move_filter_rejects_short_tasks() {
+    let target = TargetRect {
+        x: 299.0,
+        y: 299.0,
+        w: 2.0,
+        h: 2.0,
+    };
+    // Center is (300, 300): exercise both sides of the inclusive 200 px bar.
+    assert!(!gap_move_eligible(&task((100.25, 300.0), target)));
+    assert!(gap_move_eligible(&task((100.0, 300.0), target)));
+    assert!(gap_move_eligible(&task((99.75, 300.0), target)));
 }
 
 #[test]

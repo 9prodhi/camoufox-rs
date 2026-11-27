@@ -12,6 +12,34 @@ pub trait InputSink {
     fn wheel(&self, p: WheelEventParams, budget: Duration) -> Result<(), ProtocolError>;
     fn insert_text(&self, text: &str, budget: Duration) -> Result<(), ProtocolError>;
     fn evaluate(&self, expr: &str, budget: Duration) -> Result<serde_json::Value, ProtocolError>;
+    /// CSS viewport bounds for pointer planning; pure planner test sinks may
+    /// explicitly return None when they have no document.
+    fn viewport(&self, budget: Duration) -> Result<Option<super::mouse::Viewport>, ProtocolError> {
+        let value = super::humanizer::value(
+            self.evaluate("[window.innerWidth, window.innerHeight]", budget)?,
+        )?;
+        let dimension = |i| {
+            value
+                .get(i)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|n| n.is_finite() && *n >= 1.)
+                .ok_or_else(|| {
+                    ProtocolError::response_msg("humanize", "invalid viewport dimensions")
+                })
+        };
+        Ok(Some(super::mouse::Viewport {
+            width: dimension(0)?,
+            height: dimension(1)?,
+        }))
+    }
+    /// Native sinks can push document invalidation without fencing move delivery.
+    fn watch_document(
+        &self,
+        _token: serde_json::Value,
+        _budget: Duration,
+    ) -> Result<Option<super::document::DocumentWatch>, ProtocolError> {
+        Ok(None)
+    }
     /// Best-effort held-input cleanup may use a separate, bounded grace budget.
     fn cleanup_mouse(&self, p: MouseEventParams, budget: Duration) -> Result<(), ProtocolError> {
         self.mouse(p, budget)
@@ -66,6 +94,13 @@ pub trait InputSink {
 }
 
 impl InputSink for MainFrame {
+    fn watch_document(
+        &self,
+        token: serde_json::Value,
+        budget: Duration,
+    ) -> Result<Option<super::document::DocumentWatch>, ProtocolError> {
+        self.humanize_document_watch(None, token, budget).map(Some)
+    }
     fn mouse(&self, p: MouseEventParams, budget: Duration) -> Result<(), ProtocolError> {
         self.dispatch_mouse_event_with_timeout(p, budget)
     }

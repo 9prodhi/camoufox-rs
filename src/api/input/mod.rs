@@ -5,6 +5,8 @@
 pub mod keys;
 
 #[cfg(feature = "humanize")]
+pub mod document;
+#[cfg(feature = "humanize")]
 pub mod interval;
 #[cfg(feature = "humanize")]
 pub mod keyboard;

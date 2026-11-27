@@ -89,11 +89,67 @@ impl InteractionResult {
     pub fn into_value(self) -> Value {
         crate::cli::daemon::with_dialog(self.data, self.outcome)
     }
-    pub(crate) fn position(&self) -> (i32, i32) {
-        (
-            self.data["x"].as_i64().unwrap_or_default() as i32,
-            self.data["y"].as_i64().unwrap_or_default() as i32,
-        )
+    pub(super) fn into_click_selector(
+        self,
+        frames: &[String],
+    ) -> Result<(i32, i32, InteractionOutcome), InteractionError> {
+        // A real acknowledged position can accompany a dialog. Keep its outcome,
+        // as the raw selector-click API does, but never synthesize coordinates.
+        let (x, y) = self
+            .position()
+            .map_err(|_| self.legacy_error("click (move)", frames))?;
+        Ok((x, y, self.outcome))
+    }
+    pub(super) fn into_hover(self, frames: &[String]) -> Result<(i32, i32), InteractionError> {
+        self.require_complete("hover", frames)?;
+        self.position()
+            .map_err(|_| self.legacy_error("hover", frames))
+    }
+    pub(super) fn into_fill(self, frames: &[String]) -> Result<String, InteractionError> {
+        // A clear/focus evaluate can open a dialog before typing starts. Raw
+        // fill returns that evaluate error directly; typing adds its prefix.
+        let operation = if self.outcome.report.progress.contains_key("typed") {
+            "type"
+        } else {
+            ""
+        };
+        self.require_complete(operation, frames)?;
+        self.data["tag"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| self.legacy_error("type", frames))
+    }
+    pub(super) fn into_type(self, frames: &[String]) -> Result<(), InteractionError> {
+        self.require_complete("type", frames)
+    }
+    fn require_complete(&self, operation: &str, frames: &[String]) -> Result<(), InteractionError> {
+        if self.outcome.dialog.is_some() || !self.outcome.report.progress.is_empty() {
+            Err(self.legacy_error(operation, frames))
+        } else {
+            Ok(())
+        }
+    }
+    fn legacy_error(&self, operation: &str, frames: &[String]) -> InteractionError {
+        let error = self.outcome.dialog.as_ref().map_or_else(
+            || {
+                ProtocolError::response_msg(
+                    "humanize",
+                    "humanized input interrupted before completion",
+                )
+            },
+            |dialog| ProtocolError::dialog_opened(None, dialog),
+        );
+        InteractionError::from(if operation.is_empty() {
+            scoped_error(frames, error)
+        } else {
+            operation_error(frames, operation, error)
+        })
+    }
+    pub(crate) fn position(&self) -> Result<(i32, i32), InteractionError> {
+        let coordinate = |key: &str| self.data[key].as_i64().and_then(|n| i32::try_from(n).ok());
+        coordinate("x")
+            .zip(coordinate("y"))
+            .ok_or_else(|| self.legacy_error("click (move)", &[]))
     }
 }
 
@@ -366,6 +422,43 @@ fn raw_interaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn interrupted(data: Value) -> InteractionResult {
+        InteractionResult::from_response(DaemonResponse::ok(data)).unwrap()
+    }
+    fn assert_dialog_error<T: std::fmt::Debug>(result: Result<T, InteractionError>, message: &str) {
+        let error = result.unwrap_err();
+        assert_eq!(error.message, message);
+        assert_eq!(error.kind, ErrorKind::DialogOpen);
+        assert_eq!(ErrorKind::classify(&error.message), ErrorKind::DialogOpen);
+    }
+    #[test]
+    fn legacy_fill_rejects_dialog_instead_of_empty_tag() {
+        assert_dialog_error(interrupted(json!({"filled":true,"typed":0,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_fill(&[]), "type failed: open alert dialog: \"stop\"");
+        assert_dialog_error(interrupted(json!({"tag":"input","typed":1,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_fill(&["#f".into()]), "--frame #f: type failed: open alert dialog: \"stop\"");
+    }
+    #[test]
+    fn legacy_fill_dialog_while_clearing_keeps_raw_evaluation_error() {
+        assert_dialog_error(interrupted(json!({"filled":true,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_fill(&[]), "open alert dialog: \"stop\"");
+    }
+    #[test]
+    fn legacy_type_rejects_partial_typing_dialog() {
+        assert_dialog_error(interrupted(json!({"typed":1,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_type(&[]), "type failed: open alert dialog: \"stop\"");
+        assert!(interrupted(json!({"typed":1})).into_type(&[]).is_err());
+    }
+    #[test]
+    fn legacy_hover_rejects_dialog_even_with_position() {
+        assert_dialog_error(interrupted(json!({"x":20,"y":30,"path_completed":0.5,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_hover(&[]), "hover failed: open alert dialog: \"stop\"");
+    }
+    #[test]
+    fn legacy_click_selector_never_invents_dialog_coordinates() {
+        assert_dialog_error(interrupted(json!({"clicked":true,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_click_selector(&[]), "click (move) failed: open alert dialog: \"stop\"");
+        assert!(interrupted(json!({"clicked":true}))
+            .into_click_selector(&[])
+            .is_err());
+        let (x,y,outcome) = interrupted(json!({"x":20,"y":30,"dialog":{"id":"d","kind":"alert","message":"stop","default_value":null}})).into_click_selector(&[]).unwrap();
+        assert_eq!((x, y), (20, 30));
+        assert_eq!(outcome.dialog.unwrap().message, "stop");
+    }
     #[test]
     fn reports_survive_the_manager_and_daemon_boundary() {
         let data = json!({"filled":true,"selector":"#i","tag":"input","value":"🙂","warnings":["cadence warning"],"pasted":["🙂"],"scroll_fallback":true,"humanize_compressed":true});

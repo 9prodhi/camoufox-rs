@@ -332,6 +332,8 @@ impl Drop for SubscriptionGuard {
 /// `auxData.frameId == frame_id`) — never from "first event seen". A
 /// `MainFrame` cannot be constructed referring to a sub-frame.
 pub struct MainFrame {
+    #[cfg(feature = "humanize")]
+    humanize_binding: Mutex<bool>,
     /// Page-scoped Juggler session.
     session: Session,
     /// Server-assigned target ID; the target has `type == "page"`.
@@ -372,6 +374,8 @@ impl MainFrame {
         let dialog = crate::api::dialog::DialogTracker::new(dialog_policy);
         context_guards.extend(dialog.install(&connection, &session));
         MainFrame {
+            #[cfg(feature = "humanize")]
+            humanize_binding: Mutex::new(false),
             dialog,
             session,
             target_id,
@@ -394,6 +398,8 @@ impl MainFrame {
             ProtocolError::closed_with("Page.frameAttached", "tracked page has no main frame")
         })?;
         Ok(MainFrame {
+            #[cfg(feature = "humanize")]
+            humanize_binding: Mutex::new(false),
             dialog: tracked.dialog,
             session: tracked.session,
             target_id: tracked.target_id,
@@ -404,6 +410,43 @@ impl MainFrame {
             registry,
             _context_guards: tracked.session_guards,
         })
+    }
+
+    #[cfg(feature = "humanize")]
+    pub(crate) fn humanize_document_watch(
+        &self,
+        frame: Option<&str>,
+        token: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<crate::api::input::document::DocumentWatch, ProtocolError> {
+        use crate::api::input::document::{DocumentWatch, BINDING};
+        let frame = frame.map(str::to_owned).unwrap_or_else(|| self.frame_id());
+        let context = self
+            .frame_ctx(&frame)
+            .and_then(|tracker| tracker.current())
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorKind::FrameDetached,
+                    Some("humanize".into()),
+                    "navigation interrupted humanized input",
+                )
+            })?;
+        let watch =
+            DocumentWatch::subscribe(&self.connection, &self.session, frame, context, token);
+        let mut installed = self
+            .humanize_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*installed {
+            self.session.send_with_timeout(
+                "Page.addBinding",
+                json!({"name":BINDING,"script":""}),
+                timeout,
+            )?;
+            *installed = true;
+        }
+        watch.check()?;
+        Ok(watch)
     }
 
     /// Check whether this page's session has been closed or detached.

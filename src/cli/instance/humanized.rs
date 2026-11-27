@@ -15,6 +15,22 @@ struct ScopedSink {
     ancestors: Vec<(String, String)>,
 }
 impl InputSink for ScopedSink {
+    fn viewport(
+        &self,
+        b: Duration,
+    ) -> Result<Option<crate::api::input::mouse::Viewport>, ProtocolError> {
+        // Dispatch coordinates are in the top viewport even for frame targets.
+        InputSink::viewport(self.frame.as_ref(), deadline::remaining(b))
+    }
+    fn watch_document(
+        &self,
+        token: Value,
+        b: Duration,
+    ) -> Result<Option<crate::api::input::document::DocumentWatch>, ProtocolError> {
+        self.frame
+            .humanize_document_watch(self.frame_id.as_deref(), token, deadline::remaining(b))
+            .map(Some)
+    }
     // Explicit cleanup grace bypasses the request cap, but retains its own
     // <=250 ms overrun budget and the facade's document-token check.
     fn cleanup_mouse(&self, p: MouseEventParams, b: Duration) -> Result<(), ProtocolError> {

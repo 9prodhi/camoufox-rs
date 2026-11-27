@@ -2887,10 +2887,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(i32, i32, InteractionOutcome), String> {
         self.click_selector_with_outcome(instance_id, page_id, selector, frames, timeout)
-            .map(|r| {
-                let (x, y) = r.position();
-                (x, y, r.outcome)
-            })
+            .and_then(|r| r.into_click_selector(frames))
             .map_err(|e| e.message)
     }
 
@@ -2904,7 +2901,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(i32, i32), String> {
         self.hover_with_outcome(instance_id, page_id, selector, frames, timeout)
-            .map(|r| r.position())
+            .and_then(|r| r.into_hover(frames))
             .map_err(|e| e.message)
     }
 
@@ -2919,7 +2916,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<String, String> {
         self.fill_with_outcome(instance_id, page_id, selector, value, frames, timeout)
-            .map(|r| r.data["tag"].as_str().unwrap_or_default().to_owned())
+            .and_then(|r| r.into_fill(frames))
             .map_err(|e| e.message)
     }
 
@@ -2969,7 +2966,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(), String> {
         self.insert_text_with_outcome(instance_id, page_id, text, frames, timeout)
-            .map(|_| ())
+            .and_then(|r| r.into_type(frames))
             .map_err(|e| e.message)
     }
 

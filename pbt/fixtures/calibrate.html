@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Camoufox pointer calibration</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; font: 16px sans-serif; }
+  #status { position: absolute; left: 12px; top: 8px; pointer-events: none; }
+  button { position: absolute; border: 0; border-radius: 50%; background: #1765ce; color: white; cursor: crosshair; }
+  #start { left: calc(50% - 40px); top: calc(50% - 40px); width: 80px; height: 80px; }
+  #target { display: none; }
+  #rec { display: none; }
+</style>
+<div id="status">Click Start, then click each blue target as naturally and accurately as possible (40 targets). Do not resize.</div>
+<button id="start">Start</button><button id="target" aria-label="target"></button>
+<pre id="rec"></pre>
+<script>
+'use strict';
+const start = document.querySelector('#start'), target = document.querySelector('#target');
+const status = document.querySelector('#status'), rec = document.querySelector('#rec');
+const trials = [];
+let began, samples, geometry, active = false;
+// Alternating near-opposite positions on an ISO-style circular arrangement.
+// Four blocks vary amplitude and width; each block has ten acquisitions.
+function next(x, y) {
+  const i = trials.length, block = Math.floor(i / 10);
+  const radius = Math.min(innerWidth, innerHeight) * [0.25, 0.35, 0.28, 0.38][block];
+  const width = [16, 32, 48, 24][block];
+  const angle = (i * 5 % 11) * 2 * Math.PI / 11;
+  const cx = innerWidth / 2 + radius * Math.cos(angle);
+  const cy = innerHeight / 2 + radius * Math.sin(angle);
+  target.style.cssText = `display:block;left:${cx-width/2}px;top:${cy-width/2}px;width:${width}px;height:${width}px`;
+  geometry = {distance_px: Math.hypot(cx-x, cy-y), width_px: width};
+  began = performance.now();
+  samples = [{x, y, t: 0}];
+  active = true;
+  status.textContent = `Target ${i+1} / 40`;
+}
+function sample(e) {
+  const t = e.timeStamp - began;
+  if (t > samples[samples.length - 1].t) samples.push({x: e.clientX, y: e.clientY, t});
+}
+addEventListener('pointermove', e => {
+  if (!active) return;
+  const coalesced = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+  for (const point of coalesced.length ? coalesced : [e]) sample(point);
+});
+start.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  start.style.display = 'none';
+  next(e.clientX, e.clientY);
+});
+target.addEventListener('pointerdown', e => {
+  if (!active || e.button !== 0) return;
+  sample(e);
+  const duration_ms = e.timeStamp - began;
+  if (duration_ms <= 0 || samples.length < 2) return;
+  trials.push({...geometry, duration_ms, samples});
+  active = false;
+  if (trials.length === 40) {
+    target.style.display = 'none';
+    rec.textContent = JSON.stringify(trials);
+    status.textContent = 'Finished! The recorder will save your trials.';
+  } else next(e.clientX, e.clientY);
+});
+addEventListener('resize', () => {
+  if (active) {
+    active = false;
+    target.style.display = 'none';
+    status.textContent = 'Window resized: restart the recorder for consistent geometry.';
+  }
+});
+</script>

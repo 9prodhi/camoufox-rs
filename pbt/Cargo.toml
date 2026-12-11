@@ -1,0 +1,31 @@
+[package]
+name = "camoufox-pbt"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+description = "Property-based tests for camoufox-rs behavioral parity (ephyra + SigmaDrift)"
+license = "MIT"
+
+[workspace]
+
+[features]
+browser = []
+phase2 = ["browser"]
+
+[dev-dependencies]
+tiny_http = "0.12"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+camoufox = { path = "..", features = ["humanize"] }
+ephyra = { git = "https://github.com/datadog-labs/ephyra", rev = "3983b2e339ac5f6b843bef62c7fa6a88eba75370" }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+[profile.test]
+debug-assertions = true
+overflow-checks = true

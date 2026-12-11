@@ -1,0 +1,13 @@
+# Official assets from daijro/camoufox release v159.0-beta.43.
+# Digests published by the GitHub release API; arm64 also checked locally.
+[browsers.official-159-x86_64]
+version = "159.0-beta.43"
+url = "https://github.com/daijro/camoufox/releases/download/v159.0-beta.43/camoufox-159.0-beta.43-lin.x86_64.zip"
+sha256 = "9315ff337b730b697a17298b37575945036a2607b888759e900bc31f7f910cb2"
+arch = "x86_64"
+
+[browsers.official-159-aarch64]
+version = "159.0-beta.43"
+url = "https://github.com/daijro/camoufox/releases/download/v159.0-beta.43/camoufox-159.0-beta.43-lin.arm64.zip"
+sha256 = "4b57cba5ae88388c2440200daf2257be240cf1eac2c2b3adff1e2ecda1900c16"
+arch = "aarch64"

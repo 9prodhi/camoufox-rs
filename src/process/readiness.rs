@@ -34,7 +34,11 @@ const READINESS_SENTINEL: &str = "Juggler pipe initialized";
 /// `contains` matching is used, so a timestamped or prefixed line still
 /// matches. The vanilla Playwright banner (`"Juggler listening to the pipe"`)
 /// is emitted on **stdout**, which is why readiness watches both streams.
-const READINESS_SENTINELS: &[&str] = &["Juggler listening to the pipe", READINESS_SENTINEL];
+const READINESS_SENTINELS: &[&str] = &[
+    "Juggler listening to the pipe",
+    READINESS_SENTINEL,
+    "UnixControl listening on ",
+];
 
 /// Returns true if `line` contains any accepted readiness banner.
 fn is_ready_line(line: &str) -> bool {
@@ -451,6 +455,7 @@ mod tests {
         assert!(is_ready_line("Juggler pipe initialized"));
         assert!(is_ready_line("Juggler listening to the pipe"));
         assert!(is_ready_line("[ts] Juggler listening to the pipe (extra)"));
+        assert!(is_ready_line("UnixControl listening on /tmp/control.sock"));
         assert!(!is_ready_line("some unrelated startup noise"));
     }
 

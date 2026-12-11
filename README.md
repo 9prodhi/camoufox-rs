@@ -8,8 +8,10 @@ This crate implements the full stack needed to automate a Camoufox browser proce
 
 - Library crate with a synchronous API for Juggler domains (`Browser`, `MainFrame`, `Network`, `Runtime`, `Heap`)
 - Optional CLI (`--features cli`) with a Unix socket daemon for multi-instance management, file uploads, persistent profiles (`launch --profile-dir`), external subcommand plugins (`camoufox-<name>` on `PATH`), and structured error `kind` classifications
+- Optional humanized input (`--features humanize`) with SigmaDrift mouse trajectories, realistic keyboard timing, and wheel-notch scrolling
+- Dual browser backend support (`Backend::Auto`): Firefox/Camoufox over `-juggler-pipe` fd 3/4 pipes, or custom Chromium builds with `--control-socket` over `AF_UNIX` stream sockets (zero CDP)
 - Page HTTP cassette recording and deterministic offline replay with `record start/stop` and `replay start/stop`
-- Unix implementation (process + fd pipe model): Linux and macOS. Windows is not supported.
+- Unix implementation (process + fd pipe / Unix socket model): Linux and macOS. Windows is not supported.
 ## Documentation
 
 The project's documentation follows the [Diataxis](https://diataxis.fr/) framework:
@@ -32,6 +34,9 @@ The project's documentation follows the [Diataxis](https://diataxis.fr/) framewo
 - Rust 1.85+ (`rust-version` in `Cargo.toml`)
 - Unix-like OS for full functionality (process spawning + Unix sockets)
 - Camoufox binary available on disk
+- Optional `humanize` feature: a C++20-capable compiler (GCC or Clang) and C++
+  standard library for the vendored SigmaDrift shim. Without this feature the
+  client remains pure Rust: no `cc` dependency or C++ compilation.
 
 The CLI daemon resolves the Camoufox binary in this order:
 
@@ -46,7 +51,30 @@ The CLI daemon resolves the Camoufox binary in this order:
 same lookup from `camoufox::config::default_executable()`. On macOS, set
 `CAMOUFOX_BIN` or pass `--executable`.
 
-## Build
+## Install & Build
+
+### Prebuilt CLI binary (`cli` + `humanize`)
+
+Download the latest release binary for Linux (`x86_64` / `aarch64`) or macOS (`aarch64`) with `gh`:
+
+```bash
+ARCH=$(uname -m)
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+[ "$OS" = "darwin" ] && OS=macos
+[ "$ARCH" = "arm64" ] && ARCH=aarch64
+ASSET="camoufox-${OS}-${ARCH}.tar.gz"
+gh release download -R 9prodhi/camoufox-rs -p "$ASSET" -p SHA256SUMS.txt
+grep "$ASSET" SHA256SUMS.txt | sha256sum -c -
+mkdir -p ~/.local/bin && tar -xzf "$ASSET" -C ~/.local/bin
+```
+
+Or install from source with Cargo (requires Rust 1.85+ and a C++20 compiler for `humanize`):
+
+```bash
+cargo install --git https://github.com/9prodhi/camoufox-rs --tag v0.3.0 --features cli,humanize --bin camoufox
+```
+
+### Local Build
 
 Library only:
 
@@ -59,6 +87,63 @@ CLI binary:
 ```bash
 cargo build --features cli --bin camoufox
 ```
+
+### Chromium `--control-socket` Backend
+
+Point `launch --executable` at a Unix-controlled Chromium binary (basename `chrome*` or `chromium*`, or set `CAMOUFOX_BACKEND=chromium`):
+
+```bash
+camoufox launch --executable /path/to/chrome
+```
+
+## Humanized Input (optional)
+
+```bash
+cargo build --features cli,humanize --bin camoufox
+camoufox launch --headless                         # humanized by default
+camoufox launch --headless --no-humanize           # raw input for this instance
+camoufox launch --headless --humanize-profile ./profile.json
+```
+
+With `humanize` compiled in, hover, click, fill, type, press and scroll use
+human-like trajectories, key timing and wheel notches by default. Without a
+profile, `HumanProfile::default()` applies. Precedence is launch flag >
+`CAMOUFOX_HUMANIZE=0` > default. The environment variable is read by the **daemon
+process at launch**, not forwarded by the client: set it in the daemon's
+environment, or use `launch --no-humanize`. On builds without `humanize`,
+`--no-humanize` is a no-op and `--humanize-profile` fails with kind
+`invalid_argument`: `this camoufox binary was built without the humanize feature`.
+
+Official v159 uses an 8 ms move interval. The warning
+`running at 125 Hz (official Camoufox move interval 8 ms)` appears in launch
+output and on the first humanized action per page. This is not a 500 Hz browser
+patch. The first humanized move checks coalesced-event timestamps and warns if
+the measured interval differs from the declared interval by more than 1 ms.
+
+JSON action data may include `warnings` (strings), `pasted` (unmappable text
+runs and literal tabs in `fill`, inserted as text), `scroll_fallback: true` (programmatic scrolling was
+needed), and `humanize_compressed: true` (timing compressed to fit the remaining
+request budget). These fields appear only when non-empty/true. Interrupted
+actions report progress such as `typed`, `path_completed` and `last_point`.
+
+Long `type` and `fill` requests send each mapped character as acknowledged keydown/keyup events (plus Shift events when needed). On official v159 each dispatch costs about 7.5 ms, so a simple character costs at least about 15 ms before human timing and document checks. At the default 30-second timeout, long text can stop with partial input. Planned timing above 80% of the remaining budget is uniformly compressed and reports `humanize_compressed: true`; compression cannot remove protocol round-trip cost. Increase the command's `--timeout` (for example, `--timeout 120`) to allow natural timing, or launch with `--no-humanize` for bulk text entry. Long mapped text never automatically switches to paste.
+
+A long humanized action holds the instance: other commands on that instance,
+even for another page, wait until it returns (A4). Other instances are unaffected.
+Dialogs, navigation and protocol errors stop multi-step input after awaiting
+in-flight replies; input does not continue into a new document. An action begun
+after a trusted `beforeunload` but before the new document commits proceeds in
+the old document until commit, then stops with kind `navigation` (R26).
+
+**Known drag gap (F-4):** official v159 delivers held-button moves at one move
+per refresh frame; they do not get hover-style batching. Drag is measured and
+documented only, not covered by a batching guarantee. A browser-side follow-up
+is tracked in [TODOS.md](TODOS.md).
+
+For the library facade and a compilable example, see
+[Library usage](docs/howto-library-usage.md#humanized-input) and the
+[API reference](docs/reference-library-api.md#humanized-input-feature--humanize).
+Raw `MainFrame::dispatch_*` calls remain raw; library users opt in via `Humanizer`.
 
 ## CLI Quick Start
 
@@ -597,8 +682,8 @@ Protocol traffic is traced at `camoufox::protocol=trace` with bounded payload pr
   frame; after touching the top-level page, click or fill inside the frame again
 - Instance/page IDs do not survive daemon restart; persistent profiles and cassettes remain on disk
 - Most requests to the *same* instance are serialized: a long-polling command (e.g.
-  `wait --timeout 60`) on one page blocks other commands for that instance until it returns.
-  Other instances are unaffected. Download waits and cassette validation, disk I/O,
+  `wait --timeout 60`) or a long humanized action on one page blocks other commands
+  for that instance until it returns. Other instances are unaffected. Download waits and cassette validation, disk I/O,
   and draining release the instance lock.
 - `close-tab`, `stop`, and `shutdown` finalize active cassettes. Tab cleanup has a
   15-second budget after acquiring its network-operation lock; stop and shutdown

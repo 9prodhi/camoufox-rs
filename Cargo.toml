@@ -1,6 +1,6 @@
 [package]
 name = "camoufox"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Pure Rust client for Camoufox browser via the Juggler protocol"
 license = "MIT"
@@ -21,9 +21,13 @@ base64 = { version = "0.22", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[build-dependencies]
+cc = { version = "1", optional = true }
+
 [dev-dependencies]
 env_logger = "0.11"
 libc = "0.2.182"
+sha2 = "0.10"
 tempfile = "3"
 tiny_http = "0.12"
 
@@ -33,6 +37,8 @@ name = "web_browse"
 [features]
 default = []
 cli = ["clap", "env_logger", "tempfile", "sha2", "regex", "base64"]
+# Humanized input (SigmaDrift C++ via cc; needs a C++20 toolchain).
+humanize = ["dep:cc"]
 
 [[bin]]
 name = "camoufox"

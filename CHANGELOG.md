@@ -2,6 +2,16 @@
 
 All notable changes to camoufox-rs are documented here.
 
+## [0.3.0] - 2026-12-10
+
+Humanized input via SigmaDrift (mouse, keyboard, wheel), Chromium `--control-socket` Unix domain socket backend (zero CDP), and multi-architecture GitHub Release binaries.
+
+### Added
+
+- **Humanized input (`--features humanize`)**: SigmaDrift C++20 motor-synergy trajectory generation (`vendor/sigmadrift/`, `csrc/sigmadrift_shim.cpp`), Fitts-law cadence resampler and deadline scheduler, unified key table with grapheme-safe typing, wheel-notch scrolling with bounded fallback, isolated-world / context-bound action execution, `--no-humanize` and `--humanize-profile` CLI launch flags, `Humanizer` library API, and property-based test crate (`pbt/`) with pinned-browser gate (`scripts/gate`, `.github/workflows/gate.yml`).
+- **Chromium `--control-socket` backend**: `Backend::{Auto, Camoufox, Chromium}` and `control_socket` in `LaunchConfig`, full-duplex `UnixSocketTransport` (`AF_UNIX` `SOCK_STREAM` with NUL-delimited JSON framing), `process::unix::spawn_browser` with automatic executable detection (`chrome*`/`chromium*` vs Camoufox) and Linux DRM render-node GPU probing, persistent profile recognition for Chromium (`Local State` / `Default/Preferences`), and graceful `Page.addBinding` fallback when unsupported by the browser backend.
+- **Release distribution pipeline**: `.github/workflows/release.yml` builds and publishes stripped `camoufox` (`--features cli,humanize`) binaries and `SHA256SUMS.txt` on `v*` tags for `linux-x86_64`, `linux-aarch64`, and `macos-aarch64`.
+
 ## [0.2.1] - 2026-11-23
 
 Upload files to file inputs, record and replay network traffic, and keep browsing data across launches with persistent profiles.

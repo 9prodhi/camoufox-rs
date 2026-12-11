@@ -150,6 +150,10 @@ impl Harness {
         let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         child.wait().unwrap();
         let instance = Instance {
+            #[cfg(feature = "humanize")]
+            human_profile: None,
+            #[cfg(feature = "humanize")]
+            humanizers: HashMap::new(),
             instance_id: "mock".into(),
             browser,
             pid: child.id(),

@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Phase {
+pub(super) enum Phase {
     Hop,
     Describe,
     ParentFocus,
@@ -70,14 +70,14 @@ impl Transport for MockTransport {
     }
 }
 
-struct Harness {
-    instance: Instance,
+pub(super) struct Harness {
+    pub(super) instance: Instance,
     closed: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
-    stalled: Arc<AtomicBool>,
+    pub(super) stalled: Arc<AtomicBool>,
 }
 impl Harness {
-    fn new(phase: Phase) -> Self {
+    pub(super) fn new(phase: Phase) -> Self {
         let (incoming, incoming_rx) = mpsc::channel();
         let (outgoing, outgoing_rx) = mpsc::channel::<Value>();
         let closed = Arc::new(AtomicBool::new(false));
@@ -235,6 +235,10 @@ impl Harness {
         let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         child.wait().unwrap();
         let instance = Instance {
+            #[cfg(feature = "humanize")]
+            human_profile: None,
+            #[cfg(feature = "humanize")]
+            humanizers: HashMap::new(),
             instance_id: "mock".into(),
             browser,
             pid: child.id(),

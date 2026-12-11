@@ -10,11 +10,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
 
+use crate::cli::deadline;
 use crate::cli::instance::{InstanceManager, LaunchOptions, LaunchedInstance};
 use crate::cli::ipc::{DaemonRequest, DaemonResponse};
 
@@ -258,25 +259,28 @@ fn handle_connection(
         Ok(_) if !line.ends_with('\n') => {
             DaemonResponse::err("request line too large or missing newline")
         }
-        Ok(_) => match serde_json::from_str::<DaemonRequest>(&line) {
-            Ok(request) => {
-                if matches!(request, DaemonRequest::Shutdown) {
-                    waiters
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(writer);
-                    manager.begin_shutdown();
-                    stop.store(true, Ordering::Release);
-                    return Ok(());
+        Ok(_) => {
+            let received_at = Instant::now();
+            match serde_json::from_str::<DaemonRequest>(&line) {
+                Ok(request) => {
+                    if matches!(request, DaemonRequest::Shutdown) {
+                        waiters
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(writer);
+                        manager.begin_shutdown();
+                        stop.store(true, Ordering::Release);
+                        return Ok(());
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        DaemonResponse::err("daemon shutting down")
+                    } else {
+                        dispatch_guarded(request, manager, received_at)
+                    }
                 }
-                if stop.load(Ordering::Acquire) {
-                    DaemonResponse::err("daemon shutting down")
-                } else {
-                    dispatch_guarded(request, manager)
-                }
+                Err(e) => DaemonResponse::err(format!("invalid request: {e}")),
             }
-            Err(e) => DaemonResponse::err(format!("invalid request: {e}")),
-        },
+        }
         Err(e) => return Err(format!("read error: {e}")),
     };
     serde_json::to_writer(&mut writer, &response).map_err(|e| e.to_string())?;
@@ -294,35 +298,77 @@ fn respond<T: Serialize>(result: Result<T, String>) -> DaemonResponse {
     }
 }
 
+fn respond_interaction(
+    result: Result<crate::cli::instance::InteractionResult, crate::cli::instance::InteractionError>,
+) -> DaemonResponse {
+    match result {
+        Ok(value) => DaemonResponse::ok(value.into_value()),
+        Err(error) => error.into_response(),
+    }
+}
+fn respond_interaction_value(
+    result: Result<serde_json::Value, crate::cli::instance::InteractionError>,
+) -> DaemonResponse {
+    match result {
+        Ok(value) => DaemonResponse::ok(value),
+        Err(error) => error.into_response(),
+    }
+}
+
 fn launch_success_data(result: LaunchedInstance) -> serde_json::Value {
     let mut data =
         json!({"instance_id": result.instance_id, "version": result.version, "pid": result.pid});
+    #[cfg(feature = "humanize")]
+    {
+        data["humanize"] = json!(if result.humanize { "on" } else { "off" });
+        data["move_interval_ms"] = json!(result.move_interval_ms);
+        if result.humanize && result.move_interval_ms == 8.0 {
+            data["warnings"] = json!([crate::api::input::OFFICIAL_WARNING]);
+        }
+    }
     if let Some(path) = result.profile_dir {
         data["profile_dir"] = json!(path.to_string_lossy());
     }
     data
 }
 
-fn dispatch_guarded(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
+fn dispatch_guarded(
+    request: DaemonRequest,
+    mgr: &InstanceManager,
+    received_at: Instant,
+) -> DaemonResponse {
     if mgr.is_closing() && !matches!(request, DaemonRequest::Shutdown) {
         return DaemonResponse::err("daemon shutting down");
     }
-    dispatch(request, mgr)
+    dispatch(request, mgr, received_at)
 }
 
-fn with_dialog(
+pub(crate) fn with_dialog(
     mut value: serde_json::Value,
     outcome: crate::cli::instance::InteractionOutcome,
 ) -> serde_json::Value {
     if let Some(dialog) = outcome.dialog {
         value["dialog"] = json!(dialog);
     }
+    if let serde_json::Value::Object(fields) =
+        serde_json::to_value(outcome.report).expect("interaction report")
+    {
+        value
+            .as_object_mut()
+            .expect("interaction object")
+            .extend(fields);
+    }
     value
 }
 
-fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
+fn dispatch(request: DaemonRequest, mgr: &InstanceManager, received_at: Instant) -> DaemonResponse {
     // Derive the duration once; instance-scoped locking lives in the manager.
     let timeout = Duration::from_secs(request.timeout_secs());
+    let _deadline = deadline::enter(
+        received_at
+            .checked_add(timeout)
+            .unwrap_or_else(|| received_at + Duration::from_secs(100 * 365 * 24 * 60 * 60)),
+    );
     match request {
         DaemonRequest::Ping => DaemonResponse::ok(json!({"instance_count": mgr.instance_count()})),
         DaemonRequest::List => DaemonResponse::ok(json!({"instances": mgr.list()})),
@@ -332,6 +378,8 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
         DaemonRequest::ReplayStart { instance_id, page_id, dir, match_body } => respond(mgr.replay_start(&instance_id, &page_id, &dir, match_body)),
         DaemonRequest::ReplayStop { instance_id, page_id } => respond(mgr.replay_stop(&instance_id, &page_id)),
         DaemonRequest::Launch {
+            no_humanize,
+            humanize_profile,
             headless,
             executable,
             downloads_dir,
@@ -340,6 +388,7 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
             profile_dir,
         } => respond(
             mgr.launch_with_result(&LaunchOptions {
+                humanize: if no_humanize { super::instance::HumanizeChoice::Off } else { humanize_profile.map_or(super::instance::HumanizeChoice::Default, super::instance::HumanizeChoice::Profile) },
                 headless,
                 executable,
                 downloads_dir,
@@ -360,12 +409,12 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
             let result = mgr.evaluate_scoped(&instance_id, &page_id, &expression, main_world, &frames, timeout);
             respond(result.map(|result| json!({"result": result})))
         },
-        DaemonRequest::Click { instance_id, page_id, x, y } => {
+        DaemonRequest::Click { instance_id, page_id, x, y, .. } => {
             let log = mgr.download_log(&instance_id);
             let seq = log.as_ref().map(|l| l.snapshot().0);
-            let res = mgr.click(&instance_id, &page_id, x, y);
-            respond(res.map(|o| {
-                let mut obj = with_dialog(json!({"clicked": true, "x": x, "y": y}), o);
+            let res = mgr.click_with_outcome(&instance_id, &page_id, x, y, timeout);
+            respond_interaction_value(res.map(|result| {
+                let mut obj = result.into_value();
                 if let (Some(log), Some(seq)) = (log, seq) {
                     let mut dl = log.since(seq);
                     if !dl.is_empty() {
@@ -379,9 +428,9 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
         DaemonRequest::ClickSelector { instance_id, page_id, selector, frames, .. } => {
             let log = mgr.download_log(&instance_id);
             let seq = log.as_ref().map(|l| l.snapshot().0);
-            let res = mgr.click_selector(&instance_id, &page_id, &selector, &frames, timeout);
-            respond(res.map(|(x, y, o)| {
-                let mut obj = with_dialog(json!({"clicked": true, "selector": selector, "x": x, "y": y}), o);
+            let res = mgr.click_selector_with_outcome(&instance_id, &page_id, &selector, &frames, timeout);
+            respond_interaction_value(res.map(|result| {
+                let mut obj = result.into_value();
                 if let (Some(log), Some(seq)) = (log, seq) {
                     let mut dl = log.since(seq);
                     if !dl.is_empty() {
@@ -406,12 +455,12 @@ fn dispatch(request: DaemonRequest, mgr: &InstanceManager) -> DaemonResponse {
         DaemonRequest::Wait { instance_id, page_id, selector, frames, .. } => respond(mgr.wait_for_selector(&instance_id, &page_id, &selector, &frames, timeout).map(|waited_ms| json!({"found": true, "selector": selector, "waited_ms": waited_ms}))),
         DaemonRequest::SetCookie { instance_id, page_id, name, value, url, domain, path, secure, http_only, .. } => respond(mgr.set_cookie(&instance_id, &page_id, &name, &value, url.as_deref(), domain.as_deref(), path.as_deref(), secure, http_only, timeout)),
         DaemonRequest::SetHeader { instance_id, page_id, name, value } => respond(mgr.set_header(&instance_id, &page_id, &name, &value).map(|headers| { let headers: Vec<_> = headers.iter().map(|(n,v)| json!({"name": n, "value": v})).collect(); json!({"header_set": name, "headers": headers}) })),
-        DaemonRequest::Fill { instance_id, page_id, selector, value, frames, .. } => respond(mgr.fill(&instance_id, &page_id, &selector, &value, &frames, timeout).map(|tag| json!({"filled": true, "selector": selector, "tag": tag, "value": value}))),
-        DaemonRequest::Type { instance_id, page_id, text, frames, timeout_secs } => respond(mgr.insert_text_with_timeout(&instance_id, &page_id, &text, &frames, Duration::from_secs(timeout_secs)).map(|()| json!({"typed": text}))),
-        DaemonRequest::Press { instance_id, page_id, key, frames, timeout_secs } => respond(mgr.press_with_timeout(&instance_id, &page_id, &key, &frames, Duration::from_secs(timeout_secs)).map(|o| with_dialog(json!({"pressed": key}), o))),
-        DaemonRequest::Hover { instance_id, page_id, selector, frames, .. } => respond(mgr.hover(&instance_id, &page_id, &selector, &frames, timeout).map(|(x,y)| json!({"hovered": true, "selector": selector, "x": x, "y": y}))),
+        DaemonRequest::Fill { instance_id, page_id, selector, value, frames, .. } => respond_interaction(mgr.fill_with_outcome(&instance_id, &page_id, &selector, &value, &frames, timeout)),
+        DaemonRequest::Type { instance_id, page_id, text, frames, timeout_secs } => respond_interaction(mgr.insert_text_with_outcome(&instance_id, &page_id, &text, &frames, Duration::from_secs(timeout_secs))),
+        DaemonRequest::Press { instance_id, page_id, key, frames, timeout_secs } => respond_interaction(mgr.press_with_outcome(&instance_id, &page_id, &key, &frames, Duration::from_secs(timeout_secs))),
+        DaemonRequest::Hover { instance_id, page_id, selector, frames, .. } => respond_interaction(mgr.hover_with_outcome(&instance_id, &page_id, &selector, &frames, timeout)),
         DaemonRequest::Select { instance_id, page_id, selector, value, frames, .. } => respond(mgr.select_option(&instance_id, &page_id, &selector, &value, &frames, timeout).map(|r| json!({"selected": true, "selector": selector, "option_value": r.get("value"), "option_text": r.get("text")}))),
-        DaemonRequest::Scroll { instance_id, page_id, selector, .. } => respond(mgr.scroll(&instance_id, &page_id, selector.as_deref(), timeout)),
+        DaemonRequest::Scroll { instance_id, page_id, selector, .. } => respond_interaction(mgr.scroll_with_outcome(&instance_id, &page_id, selector.as_deref(), timeout)),
         DaemonRequest::Tabs { instance_id, .. } => respond(mgr.tabs(&instance_id, timeout).map(|tabs| json!({"tabs": tabs}))),
         DaemonRequest::CloseTab { instance_id, page_id } => respond(mgr.close_tab_with_result(&instance_id, &page_id)),
         DaemonRequest::Downloads {
@@ -474,9 +523,25 @@ mod tests {
     }
 
     #[test]
+    fn extreme_request_timeout_does_not_panic() {
+        let request = DaemonRequest::Click {
+            instance_id: "missing".into(),
+            page_id: "p".into(),
+            x: 0,
+            y: 0,
+            timeout_secs: u64::MAX,
+        };
+        let response = dispatch(request, &InstanceManager::new(), Instant::now());
+        assert!(!response.ok);
+    }
+    #[test]
     fn launch_success_formats_non_utf8_profile_without_panicking() {
         use std::os::unix::ffi::OsStringExt;
         let data = launch_success_data(LaunchedInstance {
+            #[cfg(feature = "humanize")]
+            humanize: false,
+            #[cfg(feature = "humanize")]
+            move_interval_ms: 8.0,
             instance_id: "00000001".into(),
             version: None,
             pid: 123,
@@ -484,13 +549,33 @@ mod tests {
                 b"/profile-\xff".to_vec(),
             ))),
         });
-        assert_eq!(
-            data,
-            json!({
-                "instance_id": "00000001", "version": null, "pid": 123,
-                "profile_dir": "/profile-\u{fffd}",
-            })
-        );
+        let expected = json!({"instance_id":"00000001","version":null,"pid":123,"profile_dir":"/profile-\u{fffd}"});
+        #[cfg(feature = "humanize")]
+        let expected = {
+            let mut expected = expected;
+            expected["humanize"] = json!("off");
+            expected["move_interval_ms"] = json!(8.0);
+            expected
+        };
+        assert_eq!(data, expected);
+    }
+
+    #[cfg(feature = "humanize")]
+    #[test]
+    fn launch_warning_only_when_humanize_is_on() {
+        for humanize in [false, true] {
+            let data = launch_success_data(LaunchedInstance {
+                humanize,
+                move_interval_ms: 8.0,
+                instance_id: "i".into(),
+                version: None,
+                pid: 1,
+                profile_dir: None,
+            });
+            assert_eq!(data["humanize"], if humanize { "on" } else { "off" });
+            assert_eq!(data["move_interval_ms"], 8.0);
+            assert_eq!(data.get("warnings").is_some(), humanize, "{data}");
+        }
     }
 
     #[test]
@@ -544,7 +629,7 @@ mod tests {
     fn requests_during_shutdown_are_refused() {
         let manager = InstanceManager::new();
         manager.begin_shutdown();
-        let response = dispatch_guarded(DaemonRequest::List, &manager);
+        let response = dispatch_guarded(DaemonRequest::List, &manager, Instant::now());
         assert!(!response.ok);
         assert_eq!(serde_json::to_value(&response).unwrap()["kind"], "daemon");
         assert!(format!("{response:?}").contains("daemon shutting down"));
@@ -620,6 +705,8 @@ mod tests {
         let profile = temp.path().join("nested").join("profile");
         let launch = |profile_dir: &str| {
             daemon.request(DaemonRequest::Launch {
+                no_humanize: false,
+                humanize_profile: None,
                 headless: Some(true),
                 // A nonexistent executable keeps the test browser-free while
                 // proving profile handling ran first.

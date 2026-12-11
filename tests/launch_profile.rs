@@ -49,6 +49,8 @@ fn launch_response_confirms_canonical_persistent_profile_only() {
         let response = send_request(
             &socket,
             &DaemonRequest::Launch {
+                no_humanize: false,
+                humanize_profile: None,
                 headless: Some(true),
                 executable: None,
                 downloads_dir: None,
@@ -79,5 +81,8 @@ fn launch_response_confirms_canonical_persistent_profile_only() {
             .ok
         );
     }
-    assert!(profile.join("prefs.js").is_file(), "profile survives stop");
+    assert!(
+        profile.join("prefs.js").is_file() || profile.join("Local State").is_file(),
+        "profile survives stop"
+    );
 }

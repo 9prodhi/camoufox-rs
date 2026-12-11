@@ -332,6 +332,8 @@ impl Drop for SubscriptionGuard {
 /// `auxData.frameId == frame_id`) — never from "first event seen". A
 /// `MainFrame` cannot be constructed referring to a sub-frame.
 pub struct MainFrame {
+    #[cfg(feature = "humanize")]
+    humanize_binding: Mutex<Option<String>>,
     /// Page-scoped Juggler session.
     session: Session,
     /// Server-assigned target ID; the target has `type == "page"`.
@@ -372,6 +374,8 @@ impl MainFrame {
         let dialog = crate::api::dialog::DialogTracker::new(dialog_policy);
         context_guards.extend(dialog.install(&connection, &session));
         MainFrame {
+            #[cfg(feature = "humanize")]
+            humanize_binding: Mutex::new(None),
             dialog,
             session,
             target_id,
@@ -394,6 +398,8 @@ impl MainFrame {
             ProtocolError::closed_with("Page.frameAttached", "tracked page has no main frame")
         })?;
         Ok(MainFrame {
+            #[cfg(feature = "humanize")]
+            humanize_binding: Mutex::new(None),
             dialog: tracked.dialog,
             session: tracked.session,
             target_id: tracked.target_id,
@@ -404,6 +410,127 @@ impl MainFrame {
             registry,
             _context_guards: tracked.session_guards,
         })
+    }
+
+    #[cfg(feature = "humanize")]
+    pub(crate) fn humanize_document_watch(
+        &self,
+        frame: Option<&str>,
+        token: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<crate::api::input::document::DocumentWatch, ProtocolError> {
+        use crate::api::input::document::DocumentWatch;
+        let frame = frame.map(str::to_owned).unwrap_or_else(|| self.frame_id());
+        let context = self.humanize_context(&frame)?;
+        let binding = self.humanize_binding_name(timeout)?;
+        let watch = DocumentWatch::subscribe(
+            &self.connection,
+            &self.session,
+            frame,
+            context,
+            token,
+            binding,
+        );
+        watch.check()?;
+        Ok(watch)
+    }
+
+    #[cfg(feature = "humanize")]
+    pub(crate) fn humanize_context(&self, frame: &str) -> Result<String, ProtocolError> {
+        let tracker = self.frame_ctx(frame).ok_or_else(|| {
+            ProtocolError::new(
+                ProtocolErrorKind::FrameDetached,
+                Some("humanize".into()),
+                "frame was detached",
+            )
+        })?;
+        tracker.current().ok_or_else(|| {
+            ProtocolError::new(
+                ProtocolErrorKind::NavigationInterrupted,
+                Some("humanize".into()),
+                "navigation interrupted humanized input",
+            )
+        })
+    }
+
+    #[cfg(feature = "humanize")]
+    pub(crate) fn check_humanize_context(
+        &self,
+        frame: &str,
+        context: &str,
+    ) -> Result<(), ProtocolError> {
+        if self.humanize_context(frame)? != context {
+            return Err(ProtocolError::new(
+                ProtocolErrorKind::NavigationInterrupted,
+                Some("humanize".into()),
+                "navigation interrupted humanized input",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "humanize")]
+    pub(crate) fn humanize_evaluate(
+        &self,
+        frame: &str,
+        context: &str,
+        expression: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        self.check_humanize_context(frame, context)?;
+        if timeout.is_zero() {
+            return Err(ProtocolError::timeout_msg(
+                "humanize",
+                "evaluation budget exhausted",
+            ));
+        }
+        let result = self.session.send_with_timeout(
+            "Runtime.evaluate",
+            json!({
+                "expression":expression,"returnByValue":true,"executionContextId":context
+            }),
+            timeout,
+        );
+        self.check_humanize_context(frame, context)?;
+        result.map_err(|e| {
+            if is_context_error(&e.message) {
+                ProtocolError::new(
+                    ProtocolErrorKind::NavigationInterrupted,
+                    Some("Runtime.evaluate".into()),
+                    "navigation interrupted humanized input",
+                )
+            } else {
+                e
+            }
+        })
+    }
+
+    #[cfg(feature = "humanize")]
+    pub(crate) fn humanize_binding_name(&self, timeout: Duration) -> Result<String, ProtocolError> {
+        use crate::api::input::document::{random_hex, WORLD_NAME};
+        let mut installed = self
+            .humanize_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(name) = installed.as_ref() {
+            return Ok(name.clone());
+        }
+        let name = format!("__camoufoxHumanize_{}", random_hex()?);
+        match self.session.send_with_timeout(
+            "Page.addBinding",
+            json!({"name":name,"script":"","worldName":WORLD_NAME}),
+            timeout,
+        ) {
+            Ok(_) => {
+                *installed = Some(name.clone());
+                Ok(name)
+            }
+            Err(e) if e.message.contains("Unknown method") => {
+                *installed = Some(String::new());
+                Ok(String::new())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Check whether this page's session has been closed or detached.
@@ -1545,7 +1672,16 @@ impl MainFrame {
     ///
     /// Returns a [`ProtocolError`] if the command fails.
     pub fn dispatch_wheel_event(&self, params: WheelEventParams) -> Result<(), ProtocolError> {
-        self.session().send(
+        self.dispatch_wheel_event_with_timeout(params, Duration::from_secs(60))
+    }
+
+    /// Dispatch a wheel event within an explicit command budget.
+    pub fn dispatch_wheel_event_with_timeout(
+        &self,
+        params: WheelEventParams,
+        timeout: Duration,
+    ) -> Result<(), ProtocolError> {
+        self.session().send_with_timeout(
             "Page.dispatchWheelEvent",
             json!({
                 "x": params.x,
@@ -1555,6 +1691,7 @@ impl MainFrame {
                 "deltaZ": params.delta_z,
                 "modifiers": params.modifiers,
             }),
+            timeout,
         )?;
         Ok(())
     }
@@ -2891,6 +3028,144 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "humanize")]
+    #[test]
+    fn humanize_binding_is_explicitly_scoped_and_randomized() {
+        let h = build_mock_frame("binding", "main");
+        h.frame.execution_context_id.on_created("initial".into());
+        let _ = h
+            .frame
+            .humanize_document_watch(None, json!("token"), Duration::from_millis(20));
+        let sent = h.out_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(sent["method"], "Page.addBinding");
+        assert_eq!(sent["params"]["worldName"], "");
+        assert_ne!(
+            sent["params"]["name"],
+            "__camoufoxHumanizeDocumentUnloading"
+        );
+        h.closed.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "humanize")]
+    #[test]
+    fn humanize_watch_distinguishes_document_navigation_and_frame_removal() {
+        use crate::api::input::document::DocumentWatch;
+        for (method, expected) in [
+            (
+                "Page.navigationStarted",
+                ProtocolErrorKind::NavigationInterrupted,
+            ),
+            ("Page.frameDetached", ProtocolErrorKind::FrameDetached),
+        ] {
+            let h = build_mock_frame("cause", "main");
+            let watch = DocumentWatch::subscribe(
+                &h.conn,
+                &h.frame.session,
+                "child".into(),
+                "ctx".into(),
+                json!("token"),
+                "binding".into(),
+            );
+            h.in_tx
+                .send(RawMessage {
+                    id: None,
+                    method: Some(method.into()),
+                    params: Some(json!({"frameId":"child"})),
+                    result: None,
+                    error: None,
+                    session_id: Some("cause".into()),
+                })
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(1);
+            let error = loop {
+                if let Err(error) = watch.check() {
+                    break error;
+                }
+                assert!(Instant::now() < end);
+                std::thread::yield_now();
+            };
+            h.closed.store(true, Ordering::SeqCst);
+            assert_eq!(error.kind, expected, "{method}: {error}");
+        }
+    }
+
+    #[cfg(feature = "humanize")]
+    #[test]
+    fn humanized_action_stops_during_setup_and_before_mutation() {
+        use crate::api::input::{interval, profile::HumanProfile, Humanizer};
+        for phase in ["binding", "initialize", "clear"] {
+            let h = build_mock_frame("action-context", "main");
+            let tracker = h.frame.execution_context_handle();
+            tracker.on_created("initial".into());
+            let tx = h.in_tx.clone();
+            let rx = h.out_rx;
+            let worker = std::thread::spawn(move || {
+                let mut replaced = false;
+                let mut crossed = false;
+                while let Ok(sent) = rx.recv_timeout(Duration::from_millis(700)) {
+                    let method = sent["method"].as_str().unwrap();
+                    let expr = sent["params"]["expression"].as_str().unwrap_or("");
+                    let trigger = (phase == "binding" && method == "Page.addBinding")
+                        || (phase == "initialize" && expr.contains("let state = window[key]"))
+                        || (phase == "clear" && expr.contains("el.focus()"));
+                    if trigger && !replaced {
+                        tracker.on_created("replacement".into());
+                        replaced = true;
+                    }
+                    if method == "Runtime.evaluate"
+                        && sent["params"]["executionContextId"] == "replacement"
+                    {
+                        crossed = true;
+                    }
+                    let error = if trigger && phase != "binding" {
+                        Some(crate::protocol::types::ErrorData {
+                            message: "Cannot find context with specified id".into(),
+                            data: None,
+                        })
+                    } else {
+                        None
+                    };
+                    let value = if expr.contains("humanize.document") {
+                        json!("doc")
+                    } else if expr.contains("scrollY") {
+                        json!({"distance":0,"scrollY":0})
+                    } else if expr.contains("el.focus()") {
+                        json!("input")
+                    } else {
+                        json!(true)
+                    };
+                    tx.send(RawMessage {
+                        id: sent["id"].as_i64(),
+                        method: None,
+                        params: None,
+                        result: Some(json!({"result":{"value":value}})),
+                        error,
+                        session_id: Some("action-context".into()),
+                    })
+                    .unwrap();
+                }
+                (replaced, crossed)
+            });
+            let mut humanizer =
+                Humanizer::new(HumanProfile::default(), interval::declared(None), 42);
+            let result = humanizer.fill(
+                &h.frame,
+                "#i",
+                "a",
+                Instant::now() + Duration::from_secs(2),
+                true,
+            );
+            let (replaced, crossed) = worker.join().unwrap();
+            h.closed.store(true, Ordering::SeqCst);
+            assert!(replaced, "phase was not reached: {phase}");
+            assert!(
+                !crossed,
+                "action evaluated in replacement during {phase}: {result:?}"
+            );
+            assert!(result.is_err(), "{phase}: {result:?}");
+        }
+    }
+
     #[test]
     fn set_file_input_files_uses_frame_object_and_command_budget() {
         let h = build_mock_frame("upload", "main");
@@ -2912,6 +3187,71 @@ mod tests {
             sent["params"],
             json!({"frameId":"child", "objectId":"input-object", "files":["/tmp/fixture.txt"]})
         );
+        h.closed.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn dispatch_wheel_event_with_timeout_uses_budget_and_payload() {
+        let h = build_mock_frame("wheel-timeout", "main");
+        let started = Instant::now();
+        let error = h
+            .frame
+            .dispatch_wheel_event_with_timeout(
+                WheelEventParams {
+                    x: 12,
+                    y: 34,
+                    delta_x: -5.0,
+                    delta_y: 100.0,
+                    delta_z: 2.0,
+                    modifiers: 4,
+                },
+                Duration::from_millis(30),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ProtocolErrorKind::Timeout);
+        assert_eq!(error.method.as_deref(), Some("Page.dispatchWheelEvent"));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let sent = h.out_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(sent["method"], "Page.dispatchWheelEvent");
+        assert_eq!(
+            sent["params"],
+            json!({"x":12, "y":34, "deltaX":-5.0, "deltaY":100.0, "deltaZ":2.0, "modifiers":4})
+        );
+        h.closed.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn dispatch_wheel_event_default_waits_for_acknowledgment() {
+        let h = build_mock_frame("wheel-default", "main");
+        let responder = std::thread::spawn(move || {
+            let sent = h.out_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(sent["method"], "Page.dispatchWheelEvent");
+            assert_eq!(
+                sent["params"],
+                json!({"x":-1, "y":2, "deltaX":0.0, "deltaY":-100.0, "deltaZ":0.0, "modifiers":0})
+            );
+            h.in_tx
+                .send(RawMessage {
+                    id: sent["id"].as_i64(),
+                    method: None,
+                    params: None,
+                    result: Some(json!({})),
+                    error: None,
+                    session_id: Some("wheel-default".into()),
+                })
+                .unwrap();
+        });
+        h.frame
+            .dispatch_wheel_event(WheelEventParams {
+                x: -1,
+                y: 2,
+                delta_x: 0.0,
+                delta_y: -100.0,
+                delta_z: 0.0,
+                modifiers: 0,
+            })
+            .unwrap();
+        responder.join().unwrap();
         h.closed.store(true, Ordering::SeqCst);
     }
 

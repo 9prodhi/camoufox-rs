@@ -1053,8 +1053,13 @@ fn extract_profile_dir_from_cmdline(pid: u64) -> Option<std::path::PathBuf> {
         .split(|&b| b == 0)
         .filter_map(|s| String::from_utf8(s.to_vec()).ok())
         .collect();
-    let pos = args.iter().position(|a| a == "-profile")?;
-    args.get(pos + 1).map(std::path::PathBuf::from)
+    if let Some(pos) = args.iter().position(|a| a == "-profile") {
+        return args.get(pos + 1).map(std::path::PathBuf::from);
+    }
+    args.iter()
+        .flat_map(|a| a.split_whitespace())
+        .find_map(|tok| tok.strip_prefix("--user-data-dir="))
+        .map(std::path::PathBuf::from)
 }
 
 /// A drop guard that sends `shutdown` to the daemon via the binary when dropped.
@@ -1196,7 +1201,7 @@ fn browser_integration_full_session() {
     );
     let launch_stderr = String::from_utf8_lossy(&launch_out.stderr);
     assert!(
-        launch_stderr.contains("version: Firefox/"),
+        launch_stderr.contains("version: Firefox/") || launch_stderr.contains("version: Chrome/"),
         "launch stderr must report browser version; got: {launch_stderr}"
     );
     assert!(
@@ -1235,6 +1240,22 @@ fn browser_integration_full_session() {
     assert!(launch_json["data"]["version"].is_string());
     assert!(launch_json["data"]["pid"].is_number());
     assert!(launch_json.get("error").is_none());
+    let data = &launch_json["data"];
+    let expected =
+        json!({"instance_id":data["instance_id"],"version":data["version"],"pid":data["pid"]});
+    #[cfg(feature = "humanize")]
+    let expected = {
+        let mut expected = expected;
+        let on = std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref() != Some("0");
+        expected["humanize"] = json!(if on { "on" } else { "off" });
+        expected["move_interval_ms"] = json!(8.0);
+        if on {
+            expected["warnings"] =
+                json!(["running at 125 Hz (official Camoufox move interval 8 ms)"]);
+        }
+        expected
+    };
+    assert_eq!(data, &expected, "launch JSON golden");
 
     // Stop second instance and assert its temporary profile directory is cleaned up.
     let second_id = launch_json["data"]["instance_id"]
@@ -1864,7 +1885,52 @@ fn browser_cli_launch_profile_dir_is_listed_and_survives_stop() {
     );
     assert_eq!(daemon.run_json(&["list"])["data"]["instances"], json!([]));
     assert!(
-        profile.join("prefs.js").is_file(),
+        profile.join("prefs.js").is_file() || profile.join("Local State").is_file(),
         "profile must survive stop"
     );
+}
+
+#[test]
+fn launch_help_lists_humanize_flags() {
+    let out = Command::new(bin())
+        .args(["launch", "--help"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("--no-humanize"), "{text}");
+    assert!(text.contains("--humanize-profile"), "{text}");
+    assert!(!Command::new(bin())
+        .args(["launch", "--no-humanize", "--humanize-profile", "x"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[cfg(not(feature = "humanize"))]
+#[test]
+fn humanize_profile_without_feature_is_invalid_argument() {
+    let mut options = camoufox::cli::instance::LaunchOptions::default();
+    options.humanize = camoufox::cli::instance::HumanizeChoice::Profile("missing.json".into());
+    let error = camoufox::cli::instance::InstanceManager::new()
+        .launch_with(&options)
+        .unwrap_err();
+    let v = serde_json::to_value(DaemonResponse::err(error)).unwrap();
+    assert_eq!(v["kind"], "invalid_argument");
+    assert_eq!(
+        v["error"],
+        "this camoufox binary was built without the humanize feature"
+    );
+}
+
+#[test]
+fn humanize_profile_with_removed_client_cwd_is_io_error() {
+    let out = run_in_removed_cwd(&["--json", "launch", "--humanize-profile", "profile.json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["kind"], "io", "{value}");
+    assert!(value["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("io error: resolve humanize profile path: "));
 }

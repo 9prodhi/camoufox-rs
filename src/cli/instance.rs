@@ -24,10 +24,10 @@ use crate::api::selectors::js_query;
 use crate::api::{
     Browser, BrowserOptions, ContextOptions, CookieOptions, DialogInfo, DialogPolicy, MainFrame,
 };
+use crate::cli::deadline;
 use crate::config::LaunchConfig;
 use crate::protocol::client::Connection;
 use crate::protocol::errors::{ProtocolError, ProtocolErrorKind};
-use crate::transport::pipe::PipeTransport;
 
 fn validate_upload_paths(paths: &[String]) -> Result<Vec<String>, String> {
     if paths.is_empty() {
@@ -260,97 +260,6 @@ fn scoped_error(frames: &[String], error: ProtocolError) -> String {
     scope_message(frames, message)
 }
 
-/// Map a key name to the `(code, key, key_code)` triple Juggler expects.
-///
-/// Accepts the common named keys plus any single printable character.
-///
-/// # Why no `text`
-///
-/// Juggler's `Page.dispatchKeyEvent` routes a keydown through
-/// `commitCompositionWith(text, …)` whenever `text` is present *and differs
-/// from* `key` — i.e. it treats it as an IME composition commit, and the page
-/// then observes `event.key === "Process"` instead of the real key. Sending
-/// `Enter` with `text: "\r"` therefore never submits a form. Omitting `text`
-/// takes the plain `keydown` path and lets Gecko derive the character itself,
-/// which is correct for both named keys and printable characters.
-fn key_descriptor(name: &str) -> Result<(String, String, u32), String> {
-    let named: Option<(&str, &str, u32)> = match name {
-        "Enter" | "Return" => Some(("Enter", "Enter", 13)),
-        "Tab" => Some(("Tab", "Tab", 9)),
-        "Escape" | "Esc" => Some(("Escape", "Escape", 27)),
-        "Backspace" => Some(("Backspace", "Backspace", 8)),
-        "Delete" => Some(("Delete", "Delete", 46)),
-        "ArrowUp" => Some(("ArrowUp", "ArrowUp", 38)),
-        "ArrowDown" => Some(("ArrowDown", "ArrowDown", 40)),
-        "ArrowLeft" => Some(("ArrowLeft", "ArrowLeft", 37)),
-        "ArrowRight" => Some(("ArrowRight", "ArrowRight", 39)),
-        "Home" => Some(("Home", "Home", 36)),
-        "End" => Some(("End", "End", 35)),
-        "PageUp" => Some(("PageUp", "PageUp", 33)),
-        "PageDown" => Some(("PageDown", "PageDown", 34)),
-        "Space" => Some(("Space", " ", 32)),
-        _ => None,
-    };
-
-    if let Some((code, key, key_code)) = named {
-        return Ok((code.to_string(), key.to_string(), key_code));
-    }
-
-    // Single printable character.
-    let mut chars = name.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) if !c.is_control() => {
-            let upper = c.to_ascii_uppercase();
-            if c.is_ascii_alphabetic() {
-                Ok((format!("Key{upper}"), c.to_string(), upper as u32))
-            } else if c.is_ascii_digit() {
-                // Digit keyCodes are the ASCII codepoint (48–57).
-                Ok((format!("Digit{c}"), c.to_string(), c as u32))
-            } else if let Some((code, key_code)) = punctuation_descriptor(c) {
-                Ok((code.to_string(), c.to_string(), key_code))
-            } else {
-                // Unmapped character (e.g. non-US-layout input): no standard
-                // `code` name; fall back to the uppercase codepoint for the
-                // legacy `keyCode`. Best effort — pages reading `event.key`
-                // still see the correct character.
-                Ok((String::new(), c.to_string(), upper as u32))
-            }
-        }
-        _ => Err(format!(
-            "unknown key {name:?}; use a single character or one of: \
-             Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, \
-             ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Space"
-        )),
-    }
-}
-
-/// Map a US-layout punctuation character to its `(code, keyCode)`.
-///
-/// The legacy `keyCode` for punctuation is NOT the character's codepoint —
-/// e.g. `.` is codepoint 46, which is *Delete's* keyCode, so a page reading
-/// `event.keyCode` would misread `press .` as Delete. This returns the real
-/// US-layout `keyCode` and the physical `code`. Shifted variants (`:` `<`
-/// `?` …) share the unshifted key's code. Returns `None` for anything not in
-/// the standard set, so the caller can fall back to codepoint best-effort.
-fn punctuation_descriptor(c: char) -> Option<(&'static str, u32)> {
-    let desc = match c {
-        ';' | ':' => ("Semicolon", 186),
-        '=' | '+' => ("Equal", 187),
-        ',' | '<' => ("Comma", 188),
-        '-' | '_' => ("Minus", 189),
-        '.' | '>' => ("Period", 190),
-        '/' | '?' => ("Slash", 191),
-        '`' | '~' => ("Backquote", 192),
-        '[' | '{' => ("BracketLeft", 219),
-        '\\' | '|' => ("Backslash", 220),
-        ']' | '}' => ("BracketRight", 221),
-        '\'' | '"' => ("Quote", 222),
-        ' ' => ("Space", 32),
-        _ => return None,
-    };
-    Some(desc)
-}
-
 // ---------------------------------------------------------------------------
 // ManagedMainFrame
 // ---------------------------------------------------------------------------
@@ -389,6 +298,8 @@ pub struct ManagedMainFrame {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct LaunchOptions {
+    /// Resolve the input mode at launch.
+    pub humanize: HumanizeChoice,
     /// `None` means headless.
     pub headless: Option<bool>,
     /// Camoufox executable; `None` uses the default install location.
@@ -402,6 +313,41 @@ pub struct LaunchOptions {
     /// Absolute path; created with mode 0700 or group/other permissions removed, canonicalized, must be empty or an existing profile, never deleted on stop.
     pub profile_dir: Option<String>,
 }
+
+/// Launch-time override for humanized input.
+#[derive(Debug, Clone, Default)]
+pub enum HumanizeChoice {
+    #[default]
+    Default,
+    Off,
+    Profile(PathBuf),
+}
+impl HumanizeChoice {
+    #[cfg(any(feature = "humanize", test))]
+    fn enabled(&self, env: Option<&str>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Profile(_) => true,
+            Self::Default => cfg!(feature = "humanize") && env != Some("0"),
+        }
+    }
+    #[cfg(feature = "humanize")]
+    fn profile(&self) -> Result<Option<crate::api::input::profile::HumanProfile>, String> {
+        if !self.enabled(std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref()) {
+            return Ok(None);
+        }
+        match self {
+            Self::Profile(p) => crate::api::input::profile::HumanProfile::load(p)
+                .map(Some)
+                .map_err(|e| format!("invalid argument: {e}")),
+            _ => Ok(Some(Default::default())),
+        }
+    }
+}
+#[cfg(feature = "humanize")]
+mod humanized;
+mod interaction;
+pub use interaction::{InteractionError, InteractionReport, InteractionResult};
 
 impl LaunchOptions {
     /// Browser-context options derived from the launch flags.
@@ -426,6 +372,9 @@ pub struct InteractionOutcome {
     /// Dialog opened by the interaction, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialog: Option<DialogInfo>,
+    /// Humanized reports and acknowledged progress; empty for raw input.
+    #[serde(flatten)]
+    pub report: InteractionReport,
 }
 
 fn interaction_error(error: ProtocolError, operation: &str) -> Result<InteractionOutcome, String> {
@@ -434,7 +383,10 @@ fn interaction_error(error: ProtocolError, operation: &str) -> Result<Interactio
             .data
             .as_deref()
             .and_then(|data| serde_json::from_str(data).ok());
-        Ok(InteractionOutcome { dialog })
+        Ok(InteractionOutcome {
+            dialog,
+            ..Default::default()
+        })
     } else {
         Err(format!("{operation} failed: {}", error.message))
     }
@@ -504,7 +456,11 @@ fn prepare_profile_dir_impl(
             path.display()
         ));
     }
-    if !path.join("prefs.js").is_file() && !path.join("times.json").is_file() {
+    let is_existing_profile = path.join("prefs.js").is_file()
+        || path.join("times.json").is_file()
+        || path.join("Local State").is_file()
+        || path.join("Default").join("Preferences").is_file();
+    if !is_existing_profile {
         let mut entries = std::fs::read_dir(&path).map_err(inspect_error)?;
         if entries.next().transpose().map_err(inspect_error)?.is_some() {
             return Err(format!(
@@ -532,6 +488,10 @@ fn prepare_profile_dir_impl(
 
 /// Browser launch details used to construct the daemon success response.
 pub(crate) struct LaunchedInstance {
+    #[cfg(feature = "humanize")]
+    pub humanize: bool,
+    #[cfg(feature = "humanize")]
+    pub move_interval_ms: f64,
     /// Allocated instance identifier.
     pub instance_id: String,
     /// Browser version when available.
@@ -544,6 +504,10 @@ pub(crate) struct LaunchedInstance {
 
 /// A running Camoufox browser instance managed by the daemon.
 pub struct Instance {
+    #[cfg(feature = "humanize")]
+    human_profile: Option<crate::api::input::profile::HumanProfile>,
+    #[cfg(feature = "humanize")]
+    humanizers: HashMap<String, crate::api::input::Humanizer>,
     instance_id: String,
     pub browser: Browser,
     pub child: Child,
@@ -890,7 +854,7 @@ impl Instance {
                 let child = mp.main_frame.resolve_child_frame(parent, sel, budget)?;
                 if focus {
                     let q = js_query(sel);
-                    self.eval_checked_frame(page_id, Some(parent), &format!("(() => {{ const el = {q}; if (!el) throw new Error('iframe disappeared'); el.focus(); }})()"), deadline.saturating_duration_since(std::time::Instant::now()))
+                    self.eval_checked_frame(page_id, Some(parent), &format!("(() => {{ const el = {q}; if (!el) throw new Error('iframe disappeared'); if (document.activeElement !== el) el.focus(); }})()"), deadline.saturating_duration_since(std::time::Instant::now()))
                     .map_err(|mut e| {e.message = format!("--frame {sel}: {}", e.message); e})?;
                 }
                 Ok(child)
@@ -1578,6 +1542,7 @@ impl Instance {
         let outcome = match result {
             Ok(()) => InteractionOutcome {
                 dialog: main_frame.pending_dialog(),
+                ..Default::default()
             },
             Err(e) if e.kind == ProtocolErrorKind::DialogOpened => {
                 let mut outcome = interaction_error(e, "upload")?;
@@ -1602,16 +1567,17 @@ impl Instance {
         let _selectors = crate::api::selectors::SelectorScope::enter();
         let deadline = std::time::Instant::now() + timeout;
         let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
-        let (code, key_name, key_code) = key_descriptor(key)?;
+        let descriptor = crate::api::input::keys::key_descriptor(key)?;
         let mp = self.page(page_id)?;
         self.focus_frame(page_id, frames, remaining())?;
 
-        // `text` is deliberately omitted — see `key_descriptor`.
+        // `text` is deliberately omitted — see `api::input::keys::key_descriptor`.
+        // `press` retains its existing payload; Shift is only used by typing.
         let make = |kind: &str| KeyEventParams {
             r#type: kind.to_string(),
-            key_code,
-            code: code.clone(),
-            key: key_name.clone(),
+            key_code: descriptor.key_code,
+            code: descriptor.code.clone(),
+            key: descriptor.key.clone(),
             repeat: false,
             location: 0,
             text: None,
@@ -1637,6 +1603,7 @@ impl Instance {
         }
         Ok(InteractionOutcome {
             dialog: mp.main_frame.pending_dialog(),
+            ..Default::default()
         })
     }
 
@@ -1769,6 +1736,8 @@ impl Instance {
             .pages
             .remove(page_id)
             .ok_or_else(|| format!("page {page_id} not found"))?;
+        #[cfg(feature = "humanize")]
+        self.humanizers.remove(page_id);
         self.record_closed_page(page_id.to_string());
         if mp.main_frame.is_crashed() {
             let _ = mp.main_frame.close();
@@ -1851,6 +1820,7 @@ impl Instance {
 
         Ok(InteractionOutcome {
             dialog: mp.main_frame.pending_dialog(),
+            ..Default::default()
         })
     }
 
@@ -2128,6 +2098,16 @@ impl InstanceManager {
         if self.is_closing() {
             return Err("daemon shutting down".into());
         }
+        #[cfg(not(feature = "humanize"))]
+        if matches!(options.humanize, HumanizeChoice::Profile(_)) {
+            return Err("this camoufox binary was built without the humanize feature".into());
+        }
+        #[cfg(feature = "humanize")]
+        let human_profile = options.humanize.profile()?;
+        #[cfg(feature = "humanize")]
+        let humanize = options
+            .humanize
+            .enabled(std::env::var("CAMOUFOX_HUMANIZE").ok().as_deref());
         if let Some(ref dir) = options.downloads_dir {
             if !dir.is_absolute() {
                 return Err("--downloads-dir must be an absolute path".to_string());
@@ -2191,7 +2171,7 @@ impl InstanceManager {
             ..Default::default()
         };
 
-        let launched = crate::process::unix::spawn(&config)
+        let launched = crate::process::unix::spawn_browser(&config)
             .map_err(|e| format!("failed to spawn browser: {e}"))?;
 
         let mut child = crate::process::ChildGuard::new(launched.child);
@@ -2200,8 +2180,11 @@ impl InstanceManager {
         let _ = crate::process::readiness::wait_for_ready(child.child_mut(), config.timeout)
             .map_err(|e| format!("browser did not become ready: {e}"))?;
 
-        let transport = PipeTransport::new(launched.command_pipe, launched.response_pipe);
-        let conn = Connection::new(Box::new(transport));
+        let transport = launched
+            .transport
+            .connect(Duration::from_secs(10))
+            .map_err(|e| format!("failed to connect to browser transport: {e}"))?;
+        let conn = Connection::new(transport);
         let session = conn.root_session();
         let browser = Browser::connect(
             conn,
@@ -2214,6 +2197,11 @@ impl InstanceManager {
         .map_err(|e| format!("bootstrap failed: {}", e.message))?;
 
         let version = browser.version().map(|s| s.to_owned());
+        #[cfg(feature = "humanize")]
+        let move_interval_ms = browser
+            .move_interval_ms()
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .unwrap_or(8.0);
 
         // Persistent profiles store browsing data in Firefox's default context.
         // Temporary profiles keep using an isolated, remove-on-detach context.
@@ -2232,6 +2220,10 @@ impl InstanceManager {
         let download_guards = download_log.subscribe(browser.connection());
 
         let instance = Instance {
+            #[cfg(feature = "humanize")]
+            human_profile,
+            #[cfg(feature = "humanize")]
+            humanizers: HashMap::new(),
             instance_id: instance_id.clone(),
             browser,
             child: child.into_child(),
@@ -2275,6 +2267,10 @@ impl InstanceManager {
         );
 
         Ok(LaunchedInstance {
+            #[cfg(feature = "humanize")]
+            humanize,
+            #[cfg(feature = "humanize")]
+            move_interval_ms,
             instance_id,
             version,
             pid,
@@ -2370,7 +2366,7 @@ impl InstanceManager {
         wait_until: Option<&str>,
     ) -> Result<NavigateOutcome, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.navigate(page_id, url, timeout, wait_until)
+            inst.navigate(page_id, url, deadline::remaining(timeout), wait_until)
         })
     }
 
@@ -2407,7 +2403,13 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.evaluate_scoped(page_id, expression, main_world, frames, timeout)
+            inst.evaluate_scoped(
+                page_id,
+                expression,
+                main_world,
+                frames,
+                deadline::remaining(timeout),
+            )
         })
     }
 
@@ -2419,7 +2421,9 @@ impl InstanceManager {
         x: i32,
         y: i32,
     ) -> Result<InteractionOutcome, String> {
-        self.with_instance(instance_id, |inst, _| inst.click(page_id, x, y))
+        self.click_with_outcome(instance_id, page_id, x, y, Duration::from_secs(60))
+            .map(|r| r.outcome)
+            .map_err(|e| e.message)
     }
 
     /// Take a screenshot.
@@ -2436,7 +2440,15 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<(Vec<u8>, String, Rect), String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.screenshot(page_id, format, quality, path, selector, clip, timeout)
+            inst.screenshot(
+                page_id,
+                format,
+                quality,
+                path,
+                selector,
+                clip,
+                deadline::remaining(timeout),
+            )
         })
     }
 
@@ -2460,6 +2472,9 @@ impl InstanceManager {
         let mut entry = entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if deadline::expired() {
+            return Err(deadline::QUEUED_TIMEOUT.to_string());
+        }
         let ManagedInstance {
             instance, context, ..
         } = &mut *entry;
@@ -2699,7 +2714,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<String, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.text(page_id, selector, frames, timeout)
+            inst.text(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2713,7 +2728,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<String, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.html(page_id, selector, frames, timeout)
+            inst.html(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2727,7 +2742,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.links(page_id, selector, frames, timeout)
+            inst.links(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2742,7 +2757,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.data(page_id, og, jsonld, meta, timeout)
+            inst.data(page_id, og, jsonld, meta, deadline::remaining(timeout))
         })
     }
 
@@ -2757,7 +2772,9 @@ impl InstanceManager {
         page_id: &str,
         timeout: Duration,
     ) -> Result<(String, String), String> {
-        self.with_instance(instance_id, |inst, _| inst.url(page_id, timeout))
+        self.with_instance(instance_id, |inst, _| {
+            inst.url(page_id, deadline::remaining(timeout))
+        })
     }
 
     /// Go back one history entry.
@@ -2785,7 +2802,7 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<u128, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.wait_for_selector(page_id, selector, frames, timeout)
+            inst.wait_for_selector(page_id, selector, frames, deadline::remaining(timeout))
         })
     }
 
@@ -2816,7 +2833,7 @@ impl InstanceManager {
                 (Some(u), _) => Some(u.to_string()),
                 (None, Some(_)) => None,
                 (None, None) => {
-                    let (page_url, _) = inst.url(page_id, timeout)?;
+                    let (page_url, _) = inst.url(page_id, deadline::remaining(timeout))?;
                     if !page_url.starts_with("http") {
                         return Err(format!(
                             "page {page_id} is at {page_url:?}; pass --url or --domain to \
@@ -2875,9 +2892,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<(i32, i32, InteractionOutcome), String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.click_selector(page_id, selector, frames, timeout)
-        })
+        self.click_selector_with_outcome(instance_id, page_id, selector, frames, timeout)
+            .and_then(|r| r.into_click_selector(frames))
+            .map_err(|e| e.message)
     }
 
     /// Hover an element by CSS selector.
@@ -2889,9 +2906,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<(i32, i32), String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.hover(page_id, selector, frames, timeout)
-        })
+        self.hover_with_outcome(instance_id, page_id, selector, frames, timeout)
+            .and_then(|r| r.into_hover(frames))
+            .map_err(|e| e.message)
     }
 
     /// Fill an element by CSS selector.
@@ -2904,9 +2921,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<String, String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.fill(page_id, selector, value, frames, timeout)
-        })
+        self.fill_with_outcome(instance_id, page_id, selector, value, frames, timeout)
+            .and_then(|r| r.into_fill(frames))
+            .map_err(|e| e.message)
     }
 
     /// Set a file input's files and return their basenames in argument order.
@@ -2924,7 +2941,13 @@ impl InstanceManager {
     ) -> Result<(Vec<String>, InteractionOutcome), String> {
         let files = validate_upload_paths(paths)?;
         let outcome = self.with_instance(instance_id, |inst, _| {
-            inst.upload(page_id, selector, paths, frames, timeout)
+            inst.upload(
+                page_id,
+                selector,
+                paths,
+                frames,
+                deadline::remaining(timeout),
+            )
         })?;
         Ok((files, outcome))
     }
@@ -2948,9 +2971,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<(), String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.insert_text(page_id, text, frames, timeout)
-        })
+        self.insert_text_with_outcome(instance_id, page_id, text, frames, timeout)
+            .and_then(|r| r.into_type(frames))
+            .map_err(|e| e.message)
     }
 
     /// Press a named key.
@@ -2972,9 +2995,9 @@ impl InstanceManager {
         frames: &[String],
         timeout: Duration,
     ) -> Result<InteractionOutcome, String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.press(page_id, key, frames, timeout)
-        })
+        self.press_with_outcome(instance_id, page_id, key, frames, timeout)
+            .map(|r| r.outcome)
+            .map_err(|e| e.message)
     }
 
     /// Select an option in a `<select>`.
@@ -2988,7 +3011,13 @@ impl InstanceManager {
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
         self.with_instance(instance_id, |inst, _| {
-            inst.select_option(page_id, selector, value, frames, timeout)
+            inst.select_option(
+                page_id,
+                selector,
+                value,
+                frames,
+                deadline::remaining(timeout),
+            )
         })
     }
 
@@ -3000,9 +3029,9 @@ impl InstanceManager {
         selector: Option<&str>,
         timeout: Duration,
     ) -> Result<serde_json::Value, String> {
-        self.with_instance(instance_id, |inst, _| {
-            inst.scroll(page_id, selector, timeout)
-        })
+        self.scroll_with_outcome(instance_id, page_id, selector, timeout)
+            .map(InteractionResult::into_value)
+            .map_err(|e| e.message)
     }
 
     // -----------------------------------------------------------------------
@@ -3015,7 +3044,9 @@ impl InstanceManager {
         instance_id: &str,
         timeout: Duration,
     ) -> Result<Vec<serde_json::Value>, String> {
-        self.with_instance(instance_id, |inst, _| Ok(inst.tabs(timeout)))
+        self.with_instance(instance_id, |inst, _| {
+            Ok(inst.tabs(deadline::remaining(timeout)))
+        })
     }
 
     /// Accept or dismiss the pending dialog on a page.
@@ -3188,6 +3219,17 @@ mod network_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_zero_disables_default() {
+        assert!(!HumanizeChoice::Default.enabled(Some("0")));
+        assert!(!HumanizeChoice::Off.enabled(None));
+        assert_eq!(
+            HumanizeChoice::Default.enabled(None),
+            cfg!(feature = "humanize")
+        );
+        assert!(HumanizeChoice::Profile("p".into()).enabled(Some("0")));
+    }
 
     #[test]
     fn upload_paths_accept_regular_files_and_symlinks_in_order() {
@@ -3431,65 +3473,6 @@ mod tests {
         assert!(literal.contains("\\u2028") && literal.contains("\\u2029"));
     }
 
-    /// Named keys map to the codes Gecko expects.
-    #[test]
-    fn key_descriptor_maps_named_keys() {
-        assert_eq!(
-            key_descriptor("Enter").unwrap(),
-            ("Enter".to_string(), "Enter".to_string(), 13)
-        );
-        assert_eq!(
-            key_descriptor("ArrowDown").unwrap(),
-            ("ArrowDown".to_string(), "ArrowDown".to_string(), 40)
-        );
-        // Aliases resolve to the canonical key.
-        assert_eq!(key_descriptor("Return").unwrap().1, "Enter");
-        assert_eq!(key_descriptor("Esc").unwrap().1, "Escape");
-    }
-
-    /// Single printable characters get a `KeyX`/`DigitN` code and the
-    /// uppercase key code, matching a US layout.
-    #[test]
-    fn key_descriptor_maps_single_characters() {
-        assert_eq!(
-            key_descriptor("a").unwrap(),
-            ("KeyA".to_string(), "a".to_string(), 'A' as u32)
-        );
-        assert_eq!(
-            key_descriptor("7").unwrap(),
-            ("Digit7".to_string(), "7".to_string(), '7' as u32)
-        );
-        // Punctuation resolves to its real US-layout `code` and legacy
-        // `keyCode` — NOT the raw codepoint. `.` must be Period/190, never
-        // codepoint 46 (which is Delete's keyCode).
-        assert_eq!(
-            key_descriptor(".").unwrap(),
-            ("Period".to_string(), ".".to_string(), 190)
-        );
-        assert_eq!(
-            key_descriptor("/").unwrap(),
-            ("Slash".to_string(), "/".to_string(), 191)
-        );
-        assert_eq!(
-            key_descriptor(";").unwrap(),
-            ("Semicolon".to_string(), ";".to_string(), 186)
-        );
-        // Shifted variants share the unshifted key's code/keyCode.
-        assert_eq!(
-            key_descriptor("?").unwrap(),
-            ("Slash".to_string(), "?".to_string(), 191)
-        );
-    }
-
-    /// Unknown multi-character key names are rejected with a helpful message
-    /// rather than silently dispatching a bogus event.
-    #[test]
-    fn key_descriptor_rejects_unknown_names() {
-        let err = key_descriptor("Frobnicate").unwrap_err();
-        assert!(err.contains("unknown key"), "got: {err}");
-        assert!(err.contains("Enter"), "error lists valid keys: {err}");
-    }
-
     /// A browser install directory holding a Camoufox `application.ini` for
     /// `version`, plus the path its executable would have.
     fn fake_browser_install(version: &str) -> (tempfile::TempDir, PathBuf) {
@@ -3653,6 +3636,10 @@ mod tests {
         let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         child.wait().unwrap();
         let mut instance = Instance {
+            #[cfg(feature = "humanize")]
+            human_profile: None,
+            #[cfg(feature = "humanize")]
+            humanizers: HashMap::new(),
             instance_id: "test".into(),
             browser,
             child,

@@ -55,18 +55,40 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Browser backend selection for [`LaunchConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backend {
+    /// Detect automatically from `control_socket`, `CAMOUFOX_BACKEND`, or the
+    /// executable basename (`chrome*` / `chromium*` -> Chromium Unix socket;
+    /// otherwise Camoufox fd 3/4 pipe).
+    #[default]
+    Auto,
+    /// Camoufox / Firefox over Juggler fd 3/4 anonymous pipes.
+    Camoufox,
+    /// Chromium compiled with `--control-socket` over an `AF_UNIX` stream
+    /// socket (zero CDP).
+    Chromium,
+}
+
 // ---------------------------------------------------------------------------
 // LaunchConfig
 // ---------------------------------------------------------------------------
 
-/// Configuration for spawning a Camoufox child process.
+/// Configuration for spawning a browser child process.
 ///
 /// The struct carries every knob needed to build the full argv and environment.
 /// Use [`Default::default()`] and then override only the fields you care about.
 #[derive(Debug, Clone)]
 pub struct LaunchConfig {
-    /// Path to the camoufox binary.
+    /// Path to the browser binary (`camoufox` or `chrome`).
     pub executable: PathBuf,
+
+    /// Browser backend mode (defaults to [`Backend::Auto`]).
+    pub backend: Backend,
+
+    /// Explicit Unix domain socket path for [`Backend::Chromium`].
+    /// When `None`, defaults to `<profile_dir>/control.sock`.
+    pub control_socket: Option<PathBuf>,
 
     /// User-data / profile directory.  When `None` the caller is expected to
     /// create a temporary directory and fill this in before launch.
@@ -100,6 +122,8 @@ impl Default for LaunchConfig {
     fn default() -> Self {
         Self {
             executable: PathBuf::from("camoufox"),
+            backend: Backend::Auto,
+            control_socket: None,
             profile_dir: None,
             headless: true,
             args: Vec::new(),
@@ -111,23 +135,160 @@ impl Default for LaunchConfig {
     }
 }
 
+fn linux_restricts_unprivileged_userns() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(val) = std::env::var("CAMOUFOX_NO_SANDBOX") {
+            let trimmed = val.trim();
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .ok()
+            .is_some_and(|s| s.trim() == "1")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Detect whether the current Linux process has read/write access to a DRM
+/// render node (`/dev/dri/renderD*`) so headless Chromium can use hardware
+/// ANGLE EGL WebGL instead of disabling GPU or falling back to SwiftShader.
+fn linux_has_accessible_drm_render_node() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(val) = std::env::var("CAMOUFOX_HEADLESS_GPU") {
+            let trimmed = val.trim();
+            if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+        let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("renderD") {
+                continue;
+            }
+            if let Ok(cpath) = std::ffi::CString::new(entry.path().as_os_str().as_encoded_bytes())
+            {
+                // SAFETY: `cpath` is a valid NUL-terminated path and `access`
+                // checks POSIX + ACL permissions without opening the driver.
+                if unsafe { libc::access(cpath.as_ptr(), libc::R_OK | libc::W_OK) } == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 impl LaunchConfig {
+    /// Resolve the concrete backend (`Backend::Camoufox` or `Backend::Chromium`).
+    pub fn effective_backend(&self) -> Backend {
+        match self.backend {
+            Backend::Camoufox => Backend::Camoufox,
+            Backend::Chromium => Backend::Chromium,
+            Backend::Auto => {
+                if self.control_socket.is_some() {
+                    return Backend::Chromium;
+                }
+                if let Ok(env_backend) = std::env::var("CAMOUFOX_BACKEND") {
+                    if env_backend.eq_ignore_ascii_case("chromium")
+                        || env_backend.eq_ignore_ascii_case("chrome")
+                    {
+                        return Backend::Chromium;
+                    }
+                    if env_backend.eq_ignore_ascii_case("camoufox")
+                        || env_backend.eq_ignore_ascii_case("firefox")
+                    {
+                        return Backend::Camoufox;
+                    }
+                }
+                let classify = |p: &Path| -> Option<Backend> {
+                    let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+                    if name == "chrome"
+                        || name == "chromium"
+                        || name == "chromium-browser"
+                        || name.starts_with("chrome-")
+                        || name.starts_with("chromium-")
+                    {
+                        Some(Backend::Chromium)
+                    } else if name == "camoufox"
+                        || name == "firefox"
+                        || name.starts_with("camoufox-")
+                        || name.starts_with("firefox-")
+                    {
+                        Some(Backend::Camoufox)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(detected) = classify(&self.executable) {
+                    return detected;
+                }
+                if let Some(env_bin) = std::env::var_os("CAMOUFOX_BIN") {
+                    if let Some(detected) = classify(Path::new(&env_bin)) {
+                        return detected;
+                    }
+                }
+                Backend::Camoufox
+            }
+        }
+    }
+
+    /// Return the Unix domain socket path for [`Backend::Chromium`], or `None`
+    /// when running Camoufox over fd 3/4 pipes.
+    pub fn effective_control_socket(&self) -> Option<PathBuf> {
+        if self.effective_backend() != Backend::Chromium {
+            return None;
+        }
+        self.control_socket
+            .clone()
+            .or_else(|| self.profile_dir.as_ref().map(|d| d.join("control.sock")))
+    }
+
     /// Validate the configuration, returning an error on the first problem.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.executable.as_os_str().is_empty() {
             return Err(ConfigError::MissingExecutable);
         }
 
+        let is_chromium = self.effective_backend() == Backend::Chromium;
         for arg in &self.args {
             if arg.is_empty() {
                 return Err(ConfigError::EmptyArg);
             }
             let lower = arg.to_ascii_lowercase();
-            if lower.starts_with("-profile") || lower.starts_with("--profile") {
-                return Err(ConfigError::ForbiddenArg(arg.clone()));
-            }
-            if lower.trim_start_matches('-').starts_with("juggler") {
-                return Err(ConfigError::ForbiddenArg(arg.clone()));
+            let stripped = lower.trim_start_matches('-');
+            if is_chromium {
+                if stripped.starts_with("remote-debugging-")
+                    || stripped.starts_with("control-socket")
+                    || stripped.starts_with("user-data-dir")
+                {
+                    return Err(ConfigError::ForbiddenArg(arg.clone()));
+                }
+            } else {
+                if lower.starts_with("-profile") || lower.starts_with("--profile") {
+                    return Err(ConfigError::ForbiddenArg(arg.clone()));
+                }
+                if stripped.starts_with("juggler") {
+                    return Err(ConfigError::ForbiddenArg(arg.clone()));
+                }
             }
         }
 
@@ -140,21 +301,67 @@ impl LaunchConfig {
 
     /// Build the full argument vector for `Command::args(...)`.
     ///
-    /// Layout (per PROTOCOL.md section 2 & 12):
-    /// ```text
-    /// -no-remote
-    /// [-headless | -wait-for-browser -foreground]
-    /// -profile <dir>
-    /// -juggler-pipe
-    /// [user args...]
-    /// [-silent | about:blank]
-    /// ```
+    /// Layout (per PROTOCOL.md section 2 & 12) for Camoufox, or native
+    /// `--control-socket` flags (zero CDP) for Chromium.
     ///
     /// # Panics
     ///
     /// Panics if `profile_dir` is `None`. The caller must ensure a directory
     /// has been assigned (or created as a temp dir) before calling this.
     pub fn build_args(&self) -> Vec<String> {
+        let profile = self
+            .profile_dir
+            .as_ref()
+            .expect("profile_dir must be set before calling build_args");
+
+        if self.effective_backend() == Backend::Chromium {
+            let sock = self
+                .effective_control_socket()
+                .expect("control_socket available when profile_dir is set");
+            let mut out = Vec::with_capacity(10 + self.args.len());
+            out.push(format!("--user-data-dir={}", profile.to_string_lossy()));
+            out.push(format!("--control-socket={}", sock.to_string_lossy()));
+            if self.headless {
+                out.push("--headless=new".into());
+                let has_arg_prefix = |prefix: &str| {
+                    self.args
+                        .iter()
+                        .any(|a| a == prefix || a.starts_with(&format!("{prefix}=")))
+                };
+                if !has_arg_prefix("--screen-info") && !has_arg_prefix("--ozone-override-screen-size")
+                {
+                    out.push(
+                        "--screen-info={1920x1080 workAreaBottom=40 colorDepth=24 devicePixelRatio=1}"
+                            .into(),
+                    );
+                }
+                if !has_arg_prefix("--window-size") {
+                    out.push("--window-size=1440,900".into());
+                }
+                if !has_arg_prefix("--use-gl")
+                    && !has_arg_prefix("--use-angle")
+                    && !has_arg_prefix("--disable-gpu")
+                    && !has_arg_prefix("--enable-unsafe-swiftshader")
+                    && linux_has_accessible_drm_render_node()
+                {
+                    out.push("--use-gl=angle".into());
+                    out.push("--use-angle=gl-egl".into());
+                }
+            }
+            out.push("--no-first-run".into());
+            out.push("--no-default-browser-check".into());
+            out.push("--disable-background-networking".into());
+            out.push("--disable-sync".into());
+            if linux_restricts_unprivileged_userns()
+                && !self.args.iter().any(|a| a == "--no-sandbox")
+            {
+                out.push("--no-sandbox".into());
+            }
+            out.extend(self.args.iter().cloned());
+            out.push("about:blank".into());
+            return out;
+        }
+
         let mut out = Vec::with_capacity(8 + self.args.len());
 
         // Mandatory first flag.
@@ -169,10 +376,6 @@ impl LaunchConfig {
         }
 
         // Profile directory (required).
-        let profile = self
-            .profile_dir
-            .as_ref()
-            .expect("profile_dir must be set before calling build_args");
         out.push("-profile".into());
         out.push(profile.to_string_lossy().into_owned());
 
@@ -674,5 +877,67 @@ mod tests {
     fn build_args_panics_without_profile() {
         let cfg = LaunchConfig::default();
         let _ = cfg.build_args();
+    }
+
+    #[test]
+    fn chromium_backend_auto_detection_and_cdp_lockout() {
+        let cfg = LaunchConfig {
+            executable: PathBuf::from("/opt/chromium/chrome"),
+            profile_dir: Some(PathBuf::from("/tmp/chrome-prof")),
+            headless: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_backend(), Backend::Chromium);
+        assert_eq!(
+            cfg.effective_control_socket(),
+            Some(PathBuf::from("/tmp/chrome-prof/control.sock"))
+        );
+        cfg.validate().expect("valid chromium config");
+        let args = cfg.build_args();
+        assert!(args.iter().any(|a| a == "--user-data-dir=/tmp/chrome-prof"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--control-socket=/tmp/chrome-prof/control.sock"));
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(args.iter().any(|a| a.starts_with("--screen-info=")));
+        assert!(args.iter().any(|a| a == "--window-size=1440,900"));
+        assert!(!args.iter().any(|a| a.contains("remote-debugging")));
+
+        let custom_cfg = LaunchConfig {
+            executable: PathBuf::from("/opt/chromium/chrome"),
+            profile_dir: Some(PathBuf::from("/tmp/chrome-prof")),
+            headless: true,
+            args: vec![
+                "--window-size=1280,720".into(),
+                "--screen-info={1280x720}".into(),
+                "--disable-gpu".into(),
+            ],
+            ..Default::default()
+        };
+        let custom_args = custom_cfg.build_args();
+        assert_eq!(
+            custom_args
+                .iter()
+                .filter(|a| a.starts_with("--window-size="))
+                .count(),
+            1
+        );
+        assert_eq!(
+            custom_args
+                .iter()
+                .filter(|a| a.starts_with("--screen-info="))
+                .count(),
+            1
+        );
+        assert!(!custom_args.iter().any(|a| a.starts_with("--use-gl")));
+        assert!(!custom_args.iter().any(|a| a.starts_with("--use-angle")));
+
+        let cdp_cfg = LaunchConfig {
+            executable: PathBuf::from("/opt/chromium/chrome"),
+            profile_dir: Some(PathBuf::from("/tmp/chrome-prof")),
+            args: vec!["--remote-debugging-port=9222".into()],
+            ..Default::default()
+        };
+        assert!(matches!(cdp_cfg.validate(), Err(ConfigError::ForbiddenArg(_))));
     }
 }

@@ -70,6 +70,8 @@ fn main() {
         }
 
         Command::Launch {
+            no_humanize,
+            humanize_profile,
             headed,
             executable,
             downloads_dir,
@@ -77,8 +79,21 @@ fn main() {
             dialogs,
             profile_dir,
         } => {
+            let humanize_profile = humanize_profile.map(|p| {
+                absolute_output_path(&p.to_string_lossy())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|e| {
+                        print_client_result(
+                            Err(format!("io error: resolve humanize profile path: {e}")),
+                            cli.json,
+                        );
+                        std::process::exit(1);
+                    })
+            });
             let persistent = profile_dir.is_some();
             let request = DaemonRequest::Launch {
+                no_humanize,
+                humanize_profile,
                 headless: Some(!headed),
                 executable,
                 downloads_dir,
@@ -208,6 +223,7 @@ fn main() {
                         page_id,
                         x,
                         y,
+                        timeout_secs: timeout,
                     },
                     Err(_) => fail(
                         cli.json,

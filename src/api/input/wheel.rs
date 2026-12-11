@@ -257,7 +257,9 @@ fn expressions(goal: &ScrollGoal) -> (String, String) {
                 format!(
                     "(() => {{ const el = {query}; if (!el) return null; \
                 const r = el.getBoundingClientRect(); \
-                let distance = r.bottom <= 0 ? r.top : (r.top >= innerHeight ? r.bottom - innerHeight : 0); \
+                let distance = r.height > innerHeight \
+                    ? (r.bottom <= 0 ? r.top : (r.top >= innerHeight ? r.bottom - innerHeight : 0)) \
+                    : (r.top < 0 ? r.top : (r.bottom > innerHeight ? r.bottom - innerHeight : 0)); \
                 let needsFallback = r.right <= 0 || r.left >= innerWidth; \
                 for (let p = el.parentElement || el.getRootNode().host; p; p = p.parentElement || p.getRootNode().host) {{ \
                     if (p === document.scrollingElement) continue; \

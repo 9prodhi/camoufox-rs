@@ -66,3 +66,12 @@ This document tracks known architectural limitations and verified future work it
 - **Cons**: Requires a Camoufox browser patch and build; must preserve native drag initiation, event ordering and acknowledgements, with browser regression coverage.
 - **Context**: F-4, `PageHandler.js:846-849`. Phase 1 measures/documents the drag gap only; it does not assert held-button batching.
 - **Depends on**: Task 17.
+
+---
+
+## 8. Generic Per-Case Watchdog for ephyra Browser Properties
+
+- **Status**: Follow-up (decided in the 2026-11-25 eng review, D9).
+- **Context**: ephyra has no per-test timeout or process isolation. The planned `pbt/` crate needs a watchdog so Tier 2 (fake Juggler peer) and Tier 3 (real Camoufox) cases cannot hang a run: a per-case deadline that kills and relaunches the browser and still reports the `EPHYRA_REPLAY` seed.
+- **Pros / Cons**: one tested helper reusable by any ephyra user who tests a server or subprocess / two copies exist until it is upstreamed, plus ephyra review overhead.
+- **Follow-up**: after PR2 (FakePeer) lands, extract pbt's watchdog into a generic helper and propose it to ephyra. Depends on PR2.

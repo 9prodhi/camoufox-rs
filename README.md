@@ -8,8 +8,10 @@ This crate implements the full stack needed to automate a Camoufox browser proce
 
 - Library crate with a synchronous API for Juggler domains (`Browser`, `MainFrame`, `Network`, `Runtime`, `Heap`)
 - Optional CLI (`--features cli`) with a Unix socket daemon for multi-instance management, file uploads, persistent profiles (`launch --profile-dir`), external subcommand plugins (`camoufox-<name>` on `PATH`), and structured error `kind` classifications
+- Optional humanized input (`--features humanize`) with SigmaDrift mouse trajectories, realistic keyboard timing, and wheel-notch scrolling
+- Dual browser backend support (`Backend::Auto`): Firefox/Camoufox over `-juggler-pipe` fd 3/4 pipes, or custom Chromium builds with `--control-socket` over `AF_UNIX` stream sockets (zero CDP)
 - Page HTTP cassette recording and deterministic offline replay with `record start/stop` and `replay start/stop`
-- Unix implementation (process + fd pipe model): Linux and macOS. Windows is not supported.
+- Unix implementation (process + fd pipe / Unix socket model): Linux and macOS. Windows is not supported.
 ## Documentation
 
 The project's documentation follows the [Diataxis](https://diataxis.fr/) framework:
@@ -49,7 +51,30 @@ The CLI daemon resolves the Camoufox binary in this order:
 same lookup from `camoufox::config::default_executable()`. On macOS, set
 `CAMOUFOX_BIN` or pass `--executable`.
 
-## Build
+## Install & Build
+
+### Prebuilt CLI binary (`cli` + `humanize`)
+
+Download the latest release binary for Linux (`x86_64` / `aarch64`) or macOS (`aarch64`) with `gh`:
+
+```bash
+ARCH=$(uname -m)
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+[ "$OS" = "darwin" ] && OS=macos
+[ "$ARCH" = "arm64" ] && ARCH=aarch64
+ASSET="camoufox-${OS}-${ARCH}.tar.gz"
+gh release download -R 9prodhi/camoufox-rs -p "$ASSET" -p SHA256SUMS.txt
+grep "$ASSET" SHA256SUMS.txt | sha256sum -c -
+mkdir -p ~/.local/bin && tar -xzf "$ASSET" -C ~/.local/bin
+```
+
+Or install from source with Cargo (requires Rust 1.85+ and a C++20 compiler for `humanize`):
+
+```bash
+cargo install --git https://github.com/9prodhi/camoufox-rs --tag v0.3.0 --features cli,humanize --bin camoufox
+```
+
+### Local Build
 
 Library only:
 
@@ -61,6 +86,14 @@ CLI binary:
 
 ```bash
 cargo build --features cli --bin camoufox
+```
+
+### Chromium `--control-socket` Backend
+
+Point `launch --executable` at a Unix-controlled Chromium binary (basename `chrome*` or `chromium*`, or set `CAMOUFOX_BACKEND=chromium`):
+
+```bash
+camoufox launch --executable /path/to/chrome
 ```
 
 ## Humanized Input (optional)

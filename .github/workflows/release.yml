@@ -72,10 +72,11 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/*.tar.gz artifacts/SHA256SUMS.txt --clobber
+          REPO="${GITHUB_REPOSITORY}"
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$REPO" artifacts/*.tar.gz artifacts/SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" \
+            gh release create "$TAG" -R "$REPO" \
               artifacts/*.tar.gz artifacts/SHA256SUMS.txt \
               --title "camoufox-rs ${TAG}" \
               --generate-notes

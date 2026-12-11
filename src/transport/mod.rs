@@ -1,5 +1,7 @@
 pub mod errors;
 pub mod pipe;
+#[cfg(unix)]
+pub mod unix_socket;
 
 use crate::protocol::types::RawMessage;
 use errors::TransportError;

@@ -257,6 +257,7 @@ let config = LaunchConfig {
     persistent: false,
     timeout: std::time::Duration::from_secs(180),
     close_timeout: std::time::Duration::from_secs(30),
+    ..Default::default()
 };
 ```
 

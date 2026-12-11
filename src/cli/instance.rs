@@ -28,7 +28,6 @@ use crate::cli::deadline;
 use crate::config::LaunchConfig;
 use crate::protocol::client::Connection;
 use crate::protocol::errors::{ProtocolError, ProtocolErrorKind};
-use crate::transport::pipe::PipeTransport;
 
 fn validate_upload_paths(paths: &[String]) -> Result<Vec<String>, String> {
     if paths.is_empty() {
@@ -457,7 +456,11 @@ fn prepare_profile_dir_impl(
             path.display()
         ));
     }
-    if !path.join("prefs.js").is_file() && !path.join("times.json").is_file() {
+    let is_existing_profile = path.join("prefs.js").is_file()
+        || path.join("times.json").is_file()
+        || path.join("Local State").is_file()
+        || path.join("Default").join("Preferences").is_file();
+    if !is_existing_profile {
         let mut entries = std::fs::read_dir(&path).map_err(inspect_error)?;
         if entries.next().transpose().map_err(inspect_error)?.is_some() {
             return Err(format!(
@@ -851,7 +854,7 @@ impl Instance {
                 let child = mp.main_frame.resolve_child_frame(parent, sel, budget)?;
                 if focus {
                     let q = js_query(sel);
-                    self.eval_checked_frame(page_id, Some(parent), &format!("(() => {{ const el = {q}; if (!el) throw new Error('iframe disappeared'); el.focus(); }})()"), deadline.saturating_duration_since(std::time::Instant::now()))
+                    self.eval_checked_frame(page_id, Some(parent), &format!("(() => {{ const el = {q}; if (!el) throw new Error('iframe disappeared'); if (document.activeElement !== el) el.focus(); }})()"), deadline.saturating_duration_since(std::time::Instant::now()))
                     .map_err(|mut e| {e.message = format!("--frame {sel}: {}", e.message); e})?;
                 }
                 Ok(child)
@@ -2168,7 +2171,7 @@ impl InstanceManager {
             ..Default::default()
         };
 
-        let launched = crate::process::unix::spawn(&config)
+        let launched = crate::process::unix::spawn_browser(&config)
             .map_err(|e| format!("failed to spawn browser: {e}"))?;
 
         let mut child = crate::process::ChildGuard::new(launched.child);
@@ -2177,8 +2180,11 @@ impl InstanceManager {
         let _ = crate::process::readiness::wait_for_ready(child.child_mut(), config.timeout)
             .map_err(|e| format!("browser did not become ready: {e}"))?;
 
-        let transport = PipeTransport::new(launched.command_pipe, launched.response_pipe);
-        let conn = Connection::new(Box::new(transport));
+        let transport = launched
+            .transport
+            .connect(Duration::from_secs(10))
+            .map_err(|e| format!("failed to connect to browser transport: {e}"))?;
+        let conn = Connection::new(transport);
         let session = conn.root_session();
         let browser = Browser::connect(
             conn,

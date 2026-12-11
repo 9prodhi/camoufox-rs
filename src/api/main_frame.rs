@@ -516,13 +516,21 @@ impl MainFrame {
             return Ok(name.clone());
         }
         let name = format!("__camoufoxHumanize_{}", random_hex()?);
-        self.session.send_with_timeout(
+        match self.session.send_with_timeout(
             "Page.addBinding",
             json!({"name":name,"script":"","worldName":WORLD_NAME}),
             timeout,
-        )?;
-        *installed = Some(name.clone());
-        Ok(name)
+        ) {
+            Ok(_) => {
+                *installed = Some(name.clone());
+                Ok(name)
+            }
+            Err(e) if e.message.contains("Unknown method") => {
+                *installed = Some(String::new());
+                Ok(String::new())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Check whether this page's session has been closed or detached.

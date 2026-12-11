@@ -1053,8 +1053,13 @@ fn extract_profile_dir_from_cmdline(pid: u64) -> Option<std::path::PathBuf> {
         .split(|&b| b == 0)
         .filter_map(|s| String::from_utf8(s.to_vec()).ok())
         .collect();
-    let pos = args.iter().position(|a| a == "-profile")?;
-    args.get(pos + 1).map(std::path::PathBuf::from)
+    if let Some(pos) = args.iter().position(|a| a == "-profile") {
+        return args.get(pos + 1).map(std::path::PathBuf::from);
+    }
+    args.iter()
+        .flat_map(|a| a.split_whitespace())
+        .find_map(|tok| tok.strip_prefix("--user-data-dir="))
+        .map(std::path::PathBuf::from)
 }
 
 /// A drop guard that sends `shutdown` to the daemon via the binary when dropped.
@@ -1196,7 +1201,7 @@ fn browser_integration_full_session() {
     );
     let launch_stderr = String::from_utf8_lossy(&launch_out.stderr);
     assert!(
-        launch_stderr.contains("version: Firefox/"),
+        launch_stderr.contains("version: Firefox/") || launch_stderr.contains("version: Chrome/"),
         "launch stderr must report browser version; got: {launch_stderr}"
     );
     assert!(
@@ -1880,7 +1885,7 @@ fn browser_cli_launch_profile_dir_is_listed_and_survives_stop() {
     );
     assert_eq!(daemon.run_json(&["list"])["data"]["instances"], json!([]));
     assert!(
-        profile.join("prefs.js").is_file(),
+        profile.join("prefs.js").is_file() || profile.join("Local State").is_file(),
         "profile must survive stop"
     );
 }

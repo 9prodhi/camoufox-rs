@@ -163,6 +163,50 @@ impl fmt::Debug for LaunchedProcess {
     }
 }
 
+/// Transport endpoint produced by [`unix::spawn_browser`].
+#[derive(Debug)]
+pub enum SpawnedTransport {
+    /// Camoufox / Firefox Juggler fd 3/4 anonymous pipes.
+    Pipe {
+        command_pipe: std::fs::File,
+        response_pipe: std::fs::File,
+    },
+    /// Chromium native `AF_UNIX` `--control-socket=<path>` transport.
+    UnixSocket { socket_path: std::path::PathBuf },
+}
+
+impl SpawnedTransport {
+    /// Open or wrap the transport ready to pass to [`crate::protocol::client::Connection::new`].
+    pub fn connect(
+        self,
+        timeout: Duration,
+    ) -> Result<Box<dyn crate::transport::Transport>, crate::transport::errors::TransportError> {
+        match self {
+            Self::Pipe {
+                command_pipe,
+                response_pipe,
+            } => Ok(Box::new(crate::transport::pipe::PipeTransport::new(
+                command_pipe,
+                response_pipe,
+            ))),
+            Self::UnixSocket { socket_path } => Ok(Box::new(
+                crate::transport::unix_socket::UnixSocketTransport::connect_with_retry(
+                    &socket_path,
+                    timeout,
+                )?,
+            )),
+        }
+    }
+}
+
+/// Unified browser launch handle supporting both Camoufox (pipes) and Chromium
+/// (Unix domain socket).
+#[derive(Debug)]
+pub struct SpawnedBrowser {
+    pub child: Child,
+    pub transport: SpawnedTransport,
+}
+
 #[cfg(test)]
 mod guard_tests {
     use super::*;

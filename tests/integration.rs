@@ -22,7 +22,6 @@ use camoufox::api::{Browser, BrowserOptions, ContextOptions};
 use camoufox::config::LaunchConfig;
 use camoufox::process;
 use camoufox::protocol::client::Connection;
-use camoufox::transport::pipe::PipeTransport;
 
 mod fixtures;
 
@@ -352,12 +351,15 @@ fn setup() -> TestBrowser {
         ..Default::default()
     };
 
-    let mut launched = process::unix::spawn(&config).expect("failed to spawn camoufox");
+    let mut launched = process::unix::spawn_browser(&config).expect("failed to spawn browser");
     let _ = process::readiness::wait_for_ready(&mut launched.child, config.timeout)
-        .expect("camoufox did not become ready");
+        .expect("browser did not become ready");
 
-    let transport = PipeTransport::new(launched.command_pipe, launched.response_pipe);
-    let conn = Connection::new(Box::new(transport));
+    let transport = launched
+        .transport
+        .connect(Duration::from_secs(10))
+        .expect("failed to connect to browser transport");
+    let conn = Connection::new(transport);
     let session = conn.root_session();
     let browser =
         Browser::connect(conn, session, BrowserOptions::default()).expect("bootstrap failed");
@@ -381,8 +383,8 @@ fn spawn_and_bootstrap() {
     // Verify browser info was populated during bootstrap.
     let version = tb.browser.version().expect("version should be Some");
     assert!(
-        version.contains("Firefox"),
-        "version should contain 'Firefox', got: {version}"
+        version.contains("Firefox") || version.contains("Chrome"),
+        "version should contain 'Firefox' or 'Chrome', got: {version}"
     );
 
     let ua = tb.browser.user_agent().expect("user_agent should be Some");
@@ -5185,8 +5187,8 @@ fn launch_profile_dir_persists_after_stop() {
     // Directory still exists and contains files written by browser (e.g. prefs.js)
     assert!(profile_path.exists());
     assert!(
-        profile_path.join("prefs.js").exists(),
-        "prefs.js must persist after instance stop"
+        profile_path.join("prefs.js").exists() || profile_path.join("Local State").exists(),
+        "profile files must persist after instance stop"
     );
 }
 

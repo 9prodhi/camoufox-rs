@@ -12,8 +12,8 @@
 //! process. Only async-signal-safe functions are permitted. We use `dup2`,
 //! `close`, and `fcntl`, all of which are async-signal-safe per POSIX.
 
-use crate::config::LaunchConfig;
-use crate::process::{LaunchedProcess, ProcessError};
+use crate::config::{Backend, LaunchConfig};
+use crate::process::{LaunchedProcess, ProcessError, SpawnedBrowser, SpawnedTransport};
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::{Command, Stdio};
@@ -227,6 +227,104 @@ fn spawn_inner(config: &LaunchConfig) -> Result<LaunchedProcess, ProcessError> {
         command_pipe,
         response_pipe,
     })
+}
+
+/// Spawn either Camoufox (fd 3/4 pipe) or Chromium (`--control-socket` Unix
+/// domain socket) according to `config.effective_backend()`.
+pub fn spawn_browser(config: &LaunchConfig) -> Result<SpawnedBrowser, ProcessError> {
+    if config.effective_backend() != Backend::Chromium {
+        let launched = spawn(config)?;
+        return Ok(SpawnedBrowser {
+            child: launched.child,
+            transport: SpawnedTransport::Pipe {
+                command_pipe: launched.command_pipe,
+                response_pipe: launched.response_pipe,
+            },
+        });
+    }
+
+    config.validate().map_err(std::io::Error::other)?;
+    let socket_path = config
+        .effective_control_socket()
+        .ok_or_else(|| ProcessError::Io(std::io::Error::other("missing control_socket path")))?;
+
+    #[cfg(target_os = "linux")]
+    let child = {
+        use std::sync::{mpsc, OnceLock};
+        type Request = (LaunchConfig, mpsc::Sender<Result<std::process::Child, ProcessError>>);
+        static CHROME_SPAWNER: OnceLock<Result<mpsc::Sender<Request>, String>> = OnceLock::new();
+        let spawner = CHROME_SPAWNER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Request>();
+            std::thread::Builder::new()
+                .name("chromium-process-spawner".into())
+                .spawn(move || {
+                    for (cfg, reply) in rx {
+                        if let Err(mpsc::SendError(Ok(mut c))) =
+                            reply.send(spawn_chromium_inner(&cfg))
+                        {
+                            let _ = super::lifecycle::force_kill(&mut c);
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(tx)
+        });
+        let spawner = spawner
+            .as_ref()
+            .map_err(|e| ProcessError::Io(std::io::Error::other(e.clone())))?;
+        let (tx, rx) = mpsc::channel();
+        spawner
+            .send((config.clone(), tx))
+            .map_err(|e| ProcessError::Io(std::io::Error::other(e.to_string())))?;
+        rx.recv()
+            .map_err(|e| ProcessError::Io(std::io::Error::other(e.to_string())))??
+    };
+    #[cfg(not(target_os = "linux"))]
+    let child = spawn_chromium_inner(config)?;
+
+    Ok(SpawnedBrowser {
+        child,
+        transport: SpawnedTransport::UnixSocket { socket_path },
+    })
+}
+
+fn spawn_chromium_inner(config: &LaunchConfig) -> Result<std::process::Child, ProcessError> {
+    let args = config.build_args();
+    let mut cmd = Command::new(&config.executable);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for (key, value) in &config.env {
+        cmd.env(key, value);
+    }
+
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::raise(libc::SIGKILL);
+                }
+            }
+            let mut mask = std::mem::zeroed();
+            libc::sigemptyset(&mut mask);
+            if libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut()) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn().map_err(ProcessError::SpawnFailed)
 }
 
 // ---------------------------------------------------------------------------
